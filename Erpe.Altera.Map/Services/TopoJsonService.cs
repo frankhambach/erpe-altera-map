@@ -31,10 +31,12 @@ public sealed class TopoJsonService : ITopoJsonService
 
     public async Task WriteAsync(
         IReadOnlyList<(string Name, IReadOnlyList<Country> Countries)> layers,
+        IReadOnlyList<(string Name, IReadOnlyList<Linework> Linework)> lineLayers,
         IReadOnlyDictionary<Arc, Coordinate[]> arcs,
         FileInfo file)
     {
         ArgumentNullException.ThrowIfNull(layers);
+        ArgumentNullException.ThrowIfNull(lineLayers);
         ArgumentNullException.ThrowIfNull(arcs);
         ArgumentNullException.ThrowIfNull(file);
 
@@ -47,6 +49,10 @@ public sealed class TopoJsonService : ITopoJsonService
                 .SelectMany(country => country.Shapes)
                 .SelectMany(shape => shape.Rings)
                 .SelectMany(ring => ring)
+                .Concat(
+                    lineLayers.SelectMany(layer => layer.Linework)
+                        .SelectMany(linework => linework.Lines)
+                        .SelectMany(line => line))
                 .Select(directed => directed.Arc)
                 .Distinct()
                 .Where(arcs.ContainsKey)
@@ -61,14 +67,14 @@ public sealed class TopoJsonService : ITopoJsonService
             Utf8JsonWriter writer = new Utf8JsonWriter(stream);
             await using (writer.ConfigureAwait(false))
             {
-                WriteTopology(writer, layers, arcs, referenced, indexes);
+                WriteTopology(writer, layers, lineLayers, arcs, referenced, indexes);
                 await writer.FlushAsync().ConfigureAwait(false);
             }
         }
 
         Log.Information(
             "Wrote {Layers} layers over {Arcs} shared arcs to {File}.",
-            layers.Count,
+            layers.Count + lineLayers.Count,
             referenced.Length,
             file.Name);
     }
@@ -76,6 +82,7 @@ public sealed class TopoJsonService : ITopoJsonService
     private static void WriteTopology(
         Utf8JsonWriter writer,
         IReadOnlyList<(string Name, IReadOnlyList<Country> Countries)> layers,
+        IReadOnlyList<(string Name, IReadOnlyList<Linework> Linework)> lineLayers,
         IReadOnlyDictionary<Arc, Coordinate[]> arcs,
         Arc[] referenced,
         Dictionary<Arc, int> indexes)
@@ -92,6 +99,11 @@ public sealed class TopoJsonService : ITopoJsonService
         foreach ((string name, IReadOnlyList<Country> countries) in layers)
         {
             WriteLayer(writer, name, countries, arcs, indexes);
+        }
+
+        foreach ((string name, IReadOnlyList<Linework> linework) in lineLayers)
+        {
+            WriteLineLayer(writer, name, linework, indexes);
         }
 
         writer.WriteEndObject();
@@ -186,6 +198,20 @@ public sealed class TopoJsonService : ITopoJsonService
         writer.WriteEndArray();
     }
 
+    private static void WriteLine(Utf8JsonWriter writer, DirectedArc[] line, Dictionary<Arc, int> indexes)
+    {
+        writer.WriteStartArray();
+        foreach (DirectedArc directed in line)
+        {
+            if (indexes.TryGetValue(directed.Arc, out int index))
+            {
+                writer.WriteNumberValue(directed.IsReversed ? ~index : index);
+            }
+        }
+
+        writer.WriteEndArray();
+    }
+
     private static void WriteShape(
         Utf8JsonWriter writer,
         Shape shape,
@@ -233,6 +259,46 @@ public sealed class TopoJsonService : ITopoJsonService
             }
 
             writer.WriteString("id", country.Id);
+            writer.WriteEndObject();
+        }
+
+        writer.WriteEndArray();
+        writer.WriteEndObject();
+    }
+
+    // A line is never turned round here: unlike a ring it has no winding to decide its direction
+    // by, and the direction it is given in is the one its maker chose to mean something.
+    private static void WriteLineLayer(
+        Utf8JsonWriter writer,
+        string name,
+        IReadOnlyList<Linework> linework,
+        Dictionary<Arc, int> indexes)
+    {
+        writer.WriteStartObject(name);
+        writer.WriteString("type", "GeometryCollection");
+        writer.WriteStartArray("geometries");
+        foreach (Linework item in linework.Where(item => item.Lines.Count > 0))
+        {
+            writer.WriteStartObject();
+            if (item.Lines.Count == 1)
+            {
+                writer.WriteString("type", "LineString");
+                writer.WritePropertyName("arcs");
+                WriteLine(writer, item.Lines[0], indexes);
+            }
+            else
+            {
+                writer.WriteString("type", "MultiLineString");
+                writer.WriteStartArray("arcs");
+                foreach (DirectedArc[] line in item.Lines)
+                {
+                    WriteLine(writer, line, indexes);
+                }
+
+                writer.WriteEndArray();
+            }
+
+            writer.WriteString("id", item.Id);
             writer.WriteEndObject();
         }
 

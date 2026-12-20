@@ -60,7 +60,7 @@ Writing `--out map.json` produces:
 | `map-only-substates.json` | the substate layer alone, likewise |
 | `map-high.json`, `map-medium.json`, `map-low.json` | the same at simplification tolerances of 0.001, 0.01 and 0.1 degrees |
 | `map-zones.json`, `map-zones-high.json`, `map-zones-medium.json`, `map-zones-low.json` | the exclusive economic zones, 200 nautical miles out to sea and over the lakes, divided by median lines where two countries' zones meet: one per unitary state and one per substate, at each detail level. With the land they are a partition of everything within 200 nautical miles of a shore, a coast written with the same coordinates on either side |
-| `map.topojson`, `map-high.topojson`, `map-medium.topojson`, `map-low.topojson` | the national layer, the substate layer and the zones as one topology per detail level, sharing one set of arcs: `countries`, `substates` and `zones` |
+| `map.topojson`, `map-high.topojson`, `map-medium.topojson`, `map-low.topojson` | one topology per detail level, its objects sharing one set of arcs: `Unitary States` and `Federated States`, which together are the national layer; `Federal States`, the substates; `Exclusive Economic Zones`; and `Coastlines`, the coast and the lake shores as lines, one geometry of each with the ids `Coast` and `Lake`. A coastline runs on across the borders that meet it, breaks only at the antimeridian, and has its land on the left |
 
 The TopoJSON is not derived from the GeoJson by comparing coordinates — it falls out of the arc graph directly, which is what the graph was built for. The two agree about every country, including which way round each ring is wound.
 

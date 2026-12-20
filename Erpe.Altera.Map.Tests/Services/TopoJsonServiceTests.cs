@@ -148,11 +148,74 @@ public class TopoJsonServiceTests
         GetSignedArea(Decode(topology, rings[1][0].GetInt32())).Should().BeNegative("the hole");
     }
 
+    [AutoCustomizedData]
+    [Test]
+    public async Task WriteAsync_ShouldWriteALineLayerOverTheArcsOfThePolygons(
+        CoordinateSequenceFactory coordinateSequenceFactory)
+    {
+        // A line layer refers to the arcs the polygons already name, so the coast is still one arc
+        // with two references, and each line keeps the direction it is handed in: unlike a ring it
+        // has no winding to be turned round by.
+        ArcGraph arcGraph = new ArcGraph(coordinateSequenceFactory);
+        Node west = arcGraph.AddNode(new Coordinate(0, 0));
+        Node east = arcGraph.AddNode(new Coordinate(10, 0));
+        Arc north = AddArc(arcGraph, coordinateSequenceFactory, west, east, [(0.0, 10.0), (10.0, 10.0)]);
+        Arc south = AddArc(arcGraph, coordinateSequenceFactory, west, east, [(0.0, -10.0), (10.0, -10.0)]);
+        Arc divider = AddArc(arcGraph, coordinateSequenceFactory, west, east, [(5.0, 0.0)]);
+        Arc lake = arcGraph.AddArc(
+            ArcKind.Lake,
+            Create(coordinateSequenceFactory, [(20, 0), (21, 0), (21, 1), (20, 0)]));
+
+        JsonElement topology = await WriteAsync(
+                arcGraph,
+                [
+                    ("countries",
+                        [
+                            CreateCountry("North", [[new DirectedArc(north, false), new DirectedArc(divider, true)]]),
+                            CreateCountry("South", [[new DirectedArc(divider, false), new DirectedArc(south, true)]]),
+                        ]),
+                ],
+                [
+                    ("Coastlines",
+                        [
+                            new Linework("Coast", [[new DirectedArc(north, true)], [new DirectedArc(south, false)]]),
+                            new Linework("Lake", [[new DirectedArc(lake, false)]]),
+                        ]),
+                ])
+            .ConfigureAwait(false);
+
+        topology.GetProperty("arcs").GetArrayLength().Should().Be(4, "the lake is named by the line alone");
+        JsonElement[] geometries =
+        [
+            .. topology.GetProperty("objects").GetProperty("Coastlines").GetProperty("geometries").EnumerateArray(),
+        ];
+        geometries.Select(geometry => geometry.GetProperty("type").GetString())
+            .Should()
+            .Equal("MultiLineString", "LineString");
+        geometries.Select(geometry => geometry.GetProperty("id").GetString()).Should().Equal("Coast", "Lake");
+
+        int northReference = geometries[0].GetProperty("arcs")[0][0].GetInt32();
+        northReference.Should().BeNegative("the north coast is handed over reversed");
+        Decode(topology, northReference)
+            .Should()
+            .Equal([(10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)], "it is written the way it was handed over");
+        geometries[1].GetProperty("arcs").GetArrayLength().Should().Be(1, "a LineString is one list of arcs");
+    }
+
     [Test]
     public async Task WriteAsync_ShouldThrowArgumentNullException_WhenTheLayersAreNull()
     {
         Func<Task> action = () =>
-            new TopoJsonService().WriteAsync(null!, new Dictionary<Arc, Coordinate[]>(), CreateFile());
+            new TopoJsonService().WriteAsync(null!, [], new Dictionary<Arc, Coordinate[]>(), CreateFile());
+
+        await action.Should().ThrowAsync<ArgumentNullException>().ConfigureAwait(false);
+    }
+
+    [Test]
+    public async Task WriteAsync_ShouldThrowArgumentNullException_WhenTheLineLayersAreNull()
+    {
+        Func<Task> action = () =>
+            new TopoJsonService().WriteAsync([], null!, new Dictionary<Arc, Coordinate[]>(), CreateFile());
 
         await action.Should().ThrowAsync<ArgumentNullException>().ConfigureAwait(false);
     }
@@ -226,13 +289,15 @@ public class TopoJsonServiceTests
 
     private static async Task<JsonElement> WriteAsync(
         ArcGraph arcGraph,
-        (string Name, IReadOnlyList<Country> Countries)[] layers)
+        (string Name, IReadOnlyList<Country> Countries)[] layers,
+        (string Name, IReadOnlyList<Linework> Linework)[]? lineLayers = null)
     {
         FileInfo file = CreateFile();
         try
         {
             await new TopoJsonService().WriteAsync(
                     layers,
+                    lineLayers ?? [],
                     arcGraph.Arcs.ToDictionary(arc => arc, arc => arc.GetFullCoordinates()),
                     file)
                 .ConfigureAwait(false);

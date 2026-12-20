@@ -571,6 +571,177 @@ internal sealed class ConvertCommand : Command
         ];
     }
 
+    // The coastline and the lake shores of the land as lines, one Linework of each. A shore is a coast
+    // or lake shore arc that the land has on one side only, which is what GetShores takes for one too:
+    // the two coast arcs with land on both sides, at Mukini and at Maranhao, are borders in all but
+    // name and are not a coastline. Taken from the land as it is written rather than from the faces,
+    // so that a shore of a face left out is not drawn where no land is written beside it, and so that
+    // the coarse outputs, whose rings are the same arcs, give the same lines over shorter arcs.
+    //
+    // The arcs go round the rings they come from, chained into runs where one shore arc follows
+    // another, so that an island is one closed line and not a handful of pieces between nodes no
+    // reader of the file can see. Each ring is walked the way it is written - counter-clockwise for
+    // a shell and clockwise for a hole - so that every line has its land on the left of it.
+    private static Linework[] GetCoastlines(IEnumerable<Country> land, IReadOnlyDictionary<Arc, Coordinate[]> arcs)
+    {
+        DirectedArc[][] rings =
+        [
+            .. land.SelectMany(country => country.Shapes)
+                .SelectMany(shape => shape.Rings.Select((ring, index) => OrientAsWritten(ring, arcs, index > 0))),
+        ];
+        Dictionary<Arc, int> sides = rings.SelectMany(ring => ring)
+            .GroupBy(directed => directed.Arc)
+            .ToDictionary(group => group.Key, group => group.Count());
+
+        return
+        [
+            new Linework(
+                "Coast",
+                Chain(GetRuns(rings, directed => IsShore(directed.Arc, ArcKind.Coast, sides)), arcs)),
+            new Linework(
+                "Lake",
+                Chain(GetRuns(rings, directed => IsShore(directed.Arc, ArcKind.Lake, sides)), arcs)),
+        ];
+    }
+
+    // The runs of every ring joined where one ends on the coordinate the next starts on, so that a
+    // coast is one line across the borders that meet it rather than a line per country: run per ring
+    // alone, 720 of the 5886 coast lines on this map were open, ending at a border. By coordinate in
+    // the file and not by node, since a shore either side of the rim meets the other at one node and
+    // 360 degrees apart, and joining them would draw a line across the map.
+    //
+    // A run begins a line where no run ends on its start, and what is left over is closed: a coast
+    // all the way round an island shared by several countries. Where two runs start on the coordinate
+    // one ends on, the lower arc identifier goes first, never the order the rings came in.
+    private static IEnumerable<DirectedArc[]> Chain(
+        IEnumerable<DirectedArc[]> runs,
+        IReadOnlyDictionary<Arc, Coordinate[]> arcs)
+    {
+        DirectedArc[][] all = [.. runs];
+        Dictionary<(double X, double Y), List<DirectedArc[]>> byStart = all
+            .GroupBy(run => GetEnd(run[0], arcs, false))
+            .ToDictionary(group => group.Key, group => group.OrderBy(run => run[0].Arc.Id).ToList());
+        HashSet<(double X, double Y)> ends = [.. all.Select(run => GetEnd(run[^1], arcs, true))];
+
+        foreach (DirectedArc[] first in all
+                     .Where(run => !ends.Contains(GetEnd(run[0], arcs, false)))
+                     .Concat(all.Where(run => ends.Contains(GetEnd(run[0], arcs, false))))
+                     .ToArray())
+        {
+            if (!byStart[GetEnd(first[0], arcs, false)].Remove(first))
+            {
+                continue;
+            }
+
+            List<DirectedArc> line = [.. first];
+            (double X, double Y) start = GetEnd(first[0], arcs, false);
+            (double X, double Y) end = GetEnd(first[^1], arcs, true);
+            while (!end.Equals(start) && byStart.TryGetValue(end, out List<DirectedArc[]>? next) && (next.Count > 0))
+            {
+                DirectedArc[] run = next[0];
+                next.RemoveAt(0);
+                line.AddRange(run);
+                end = GetEnd(run[^1], arcs, true);
+            }
+
+            yield return [.. line];
+        }
+    }
+
+    // The first or the last coordinate of an arc as it is walked, in the coordinates it is written in.
+    private static (double X, double Y) GetEnd(DirectedArc directed, IReadOnlyDictionary<Arc, Coordinate[]> arcs, bool isLast)
+    {
+        Coordinate[] line = arcs[directed.Arc];
+        Coordinate coordinate = isLast != directed.IsReversed ? line[^1] : line[0];
+        return (coordinate.X, coordinate.Y);
+    }
+
+    // The national layer split by what a country is, the substates beside it and the zones. The
+    // unitary states and the federations together are the national layer, so the two together are
+    // still a partition of the land, as the federal states are on their own; and the unitary states
+    // and the federal states together are the combined output, a third.
+    private static (string Name, IReadOnlyList<Country> Countries)[] GetTopoJsonLayers(
+        IEnumerable<Country> national,
+        IReadOnlyList<Country> substates,
+        IReadOnlyList<Country> economicZones)
+    {
+        return
+        [
+            ("Unitary States", [.. national.Where(country => country.Type == CountryType.UnitaryState)]),
+            ("Federated States", [.. national.Where(country => country.Type == CountryType.FederatedState)]),
+            ("Federal States", substates),
+            ("Exclusive Economic Zones", economicZones),
+        ];
+    }
+
+    private static bool IsShore(Arc arc, ArcKind kind, Dictionary<Arc, int> sides)
+    {
+        return (arc.Kind == kind) && (sides[arc] == 1);
+    }
+
+    // The maximal runs of a ring's arcs that pass the test, read round the ring, so that a run
+    // across the point the ring happens to start at comes out as one. A ring that passes whole is
+    // one run, closed.
+    private static IEnumerable<DirectedArc[]> GetRuns(IEnumerable<DirectedArc[]> rings, Func<DirectedArc, bool> isIncluded)
+    {
+        foreach (DirectedArc[] ring in rings)
+        {
+            int start = Array.FindIndex(ring, directed => !isIncluded(directed));
+            if (start < 0)
+            {
+                yield return ring;
+                continue;
+            }
+
+            List<DirectedArc> run = [];
+            for (int i = 1; i <= ring.Length; ++i)
+            {
+                DirectedArc directed = ring[(start + i) % ring.Length];
+                if (isIncluded(directed))
+                {
+                    run.Add(directed);
+                }
+                else if (run.Count > 0)
+                {
+                    yield return [.. run];
+                    run.Clear();
+                }
+            }
+        }
+    }
+
+    // A ring as the topology writes it: counter-clockwise for a shell and clockwise for a hole in
+    // the coordinates of the file, decided by the same winding rule both writers use. The source
+    // map's y runs down the page, so the way a ring was walked there says nothing about this.
+    private static DirectedArc[] OrientAsWritten(
+        DirectedArc[] ring,
+        IReadOnlyDictionary<Arc, Coordinate[]> arcs,
+        bool isHole)
+    {
+        List<Coordinate> coordinates = [];
+        foreach (DirectedArc directed in ring)
+        {
+            IEnumerable<Coordinate> line = directed.IsReversed
+                ? Enumerable.Reverse(arcs[directed.Arc])
+                : arcs[directed.Arc];
+            foreach (Coordinate coordinate in line)
+            {
+                if ((coordinates.Count == 0) || !coordinates[^1].Equals2D(coordinate))
+                {
+                    coordinates.Add(coordinate);
+                }
+            }
+        }
+
+        int winding = coordinates.GetWinding();
+        if ((winding == 0) || ((winding > 0) != isHole))
+        {
+            return ring;
+        }
+
+        return [.. ring.Reverse().Select(directed => new DirectedArc(directed.Arc, !directed.IsReversed))];
+    }
+
     // The coasts and lake shores of the land that no zone lies beside, each counted once and named
     // by the country whose land it bounds. Every shore was given a zone, so these are where there is
     // no water beside the land to put one in. On this map that is 10 arcs of 97 segments: 93 of
@@ -1294,7 +1465,8 @@ internal sealed class ConvertCommand : Command
         // with two references instead of the same line written twice. It is also why out.json
         // carries segments used three times and this does not.
         await this.topoJsonService.WriteAsync(
-                [("countries", national), ("substates", substates), ("zones", economicZones)],
+                GetTopoJsonLayers(national, substates, economicZones),
+                [("Coastlines", GetCoastlines(written, arcs))],
                 arcs,
                 GetTopoJsonFile(outFile, string.Empty))
             .ConfigureAwait(false);
@@ -1344,17 +1516,13 @@ internal sealed class ConvertCommand : Command
             // The same rings over shorter arcs. Which vertices went was decided once per arc, so
             // dropping them from the arcs is the whole of simplifying the topology: no reference
             // changes and the two sides of a border stay the same line.
+            Dictionary<Arc, Coordinate[]> simplifiedArcs = arcs.ToDictionary(
+                pair => pair.Key,
+                pair => pair.Value.Where(coordinate => !removed.Contains((coordinate.X, coordinate.Y))).ToArray());
             await this.topoJsonService.WriteAsync(
-                    [
-                        ("countries", simplified),
-                        ("substates", simplifiedSubstates),
-                        ("zones", simplifiedZones),
-                    ],
-                    arcs.ToDictionary(
-                        pair => pair.Key,
-                        pair => pair.Value
-                            .Where(coordinate => !removed.Contains((coordinate.X, coordinate.Y)))
-                            .ToArray()),
+                    GetTopoJsonLayers(simplified, simplifiedSubstates, simplifiedZones),
+                    [("Coastlines", GetCoastlines(simplifiedWritten, simplifiedArcs))],
+                    simplifiedArcs,
                     GetTopoJsonFile(outFile, output.Suffix))
                 .ConfigureAwait(false);
         }
