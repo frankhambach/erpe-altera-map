@@ -78,9 +78,11 @@ internal sealed class ConvertCommand : Command
     // save it, and 6 is about how much of an island is left rather than whether it is left.
     private const int OpenArcMinimumPoints = 2;
 
-    private const double LowTolerance = 0.01;
+    private const double LowTolerance = 0.1;
 
-    private const double MediumTolerance = 0.001;
+    private const double MediumTolerance = 0.01;
+
+    private const double HighTolerance = 0.001;
 
     private const double SnapTolerance = 0.02;
 
@@ -1308,6 +1310,7 @@ internal sealed class ConvertCommand : Command
         // the whole pipeline is built for.
         foreach ((string Suffix, double Tolerance) output in new[]
                      {
+                         (Suffix: "-high", Tolerance: HighTolerance),
                          (Suffix: "-medium", Tolerance: MediumTolerance),
                          (Suffix: "-low", Tolerance: LowTolerance),
                      })
