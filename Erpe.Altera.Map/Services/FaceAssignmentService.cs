@@ -36,6 +36,22 @@ public sealed class FaceAssignmentService : IFaceAssignmentService
     // claimants - which is what makes this a reading of the data rather than a setting.
     private const double MinimumClaimShare = 0.15;
 
+    // How thin a face bounded only by lake shore may be, on the area to length ratio, and
+    // still be taken for land when no water lies beside it. Such a face is not a lake but a
+    // speck the noding leaves where lake shore lines cross: its corners are crossing points
+    // put on the 0.0001 grid, and rounding them can close a triangle between three lines that
+    // never enclosed anything in the drawing. Left as water it is a hole in no country, since
+    // each country round it sees only some of its sides, but it is a hole in the land as a
+    // whole, and the landmasses carried one of 7.95e-10 square degrees at Michigan and
+    // Muskigumee for it.
+    //
+    // Measured over the 460 faces bounded only by lake shore with no water beside them: the
+    // speck comes to 9.3e-5, 0.0028 units round, and the 459 lakes start at 0.255, a span of
+    // 2750x with nothing in it. This sits near the middle of it on a logarithmic scale. A
+    // speck with water beside it is left alone: it is part of the lake already, and the two
+    // loops of that kind here, 0.031 and 0.048 units round, vanish into their lakes.
+    private const double MaximumSpeckAreaToLengthRatio = 0.005;
+
     private readonly GeometryFactory geometryFactory;
 
     public FaceAssignmentService(GeometryFactory geometryFactory)
@@ -50,7 +66,7 @@ public sealed class FaceAssignmentService : IFaceAssignmentService
         ArgumentNullException.ThrowIfNull(arcGraph);
         ArgumentNullException.ThrowIfNull(countries);
 
-        bool[] isWater = GetWater(arcGraph);
+        bool[] isWater = this.GetWater(arcGraph);
         STRtree<(Polygon Polygon, Country Country)> shapes = BuildShapeIndex(countries);
 
         int water = 0;
@@ -160,23 +176,6 @@ public sealed class FaceAssignmentService : IFaceAssignmentService
             reported);
     }
 
-    // A face the lake shore alone bounds is water. Anything with a border or a sea coast in
-    // it is territory, however it happens to nest.
-    //
-    // Nesting cannot decide this. A lake with a border ending on its shore is not enclosed at
-    // all in the topological sense: the land faces around it take the lake shore into their
-    // own boundaries, so no face carries the lake as a hole and there is nothing to be inside
-    // of. That is the case for 126 of the 462 lakes here, including every large one. Nesting
-    // also mistakes an enclave, which is land enclosed by land, for water.
-    private static bool[] GetWater(ArcGraph arcGraph)
-    {
-        return
-        [
-            .. arcGraph.Faces.Select(
-                face => !face.Shell.IsEmpty && face.Shell.All(directed => directed.Arc.Kind == ArcKind.Lake)),
-        ];
-    }
-
     private static STRtree<(Polygon Polygon, Country Country)> BuildShapeIndex(IEnumerable<Country> countries)
     {
         STRtree<(Polygon Polygon, Country Country)> index = new STRtree<(Polygon Polygon, Country Country)>();
@@ -278,6 +277,66 @@ public sealed class FaceAssignmentService : IFaceAssignmentService
         }
 
         return length;
+    }
+
+    // A face the lake shore alone bounds is water. Anything with a border or a sea coast in
+    // it is territory, however it happens to nest.
+    //
+    // Nesting cannot decide this. A lake with a border ending on its shore is not enclosed at
+    // all in the topological sense: the land faces around it take the lake shore into their
+    // own boundaries, so no face carries the lake as a hole and there is nothing to be inside
+    // of. That is the case for 126 of the 462 lakes here, including every large one. Nesting
+    // also mistakes an enclave, which is land enclosed by land, for water.
+    //
+    // Except a speck: a face the lake shore bounds that has land on every side and is too thin
+    // to be a lake, which MaximumSpeckAreaToLengthRatio says more about. It is land, and goes
+    // through the claims like any other land face.
+    private bool[] GetWater(ArcGraph arcGraph)
+    {
+        bool[] isLakeShore =
+        [
+            .. arcGraph.Faces.Select(
+                face => !face.Shell.IsEmpty && face.Shell.All(directed => directed.Arc.Kind == ArcKind.Lake)),
+        ];
+
+        Dictionary<DirectedArc, int> faces = new Dictionary<DirectedArc, int>();
+        for (int i = 0; i < arcGraph.Faces.Count; ++i)
+        {
+            foreach (DirectedArc directed in arcGraph.Faces[i].Shell.Concat(arcGraph.Faces[i].Holes.SelectMany(hole => hole)))
+            {
+                faces[directed] = i;
+            }
+        }
+
+        bool[] isWater = [.. isLakeShore];
+        int specks = 0;
+        for (int i = 0; i < arcGraph.Faces.Count; ++i)
+        {
+            if (!isLakeShore[i]
+                || arcGraph.Faces[i].Shell.Any(
+                    directed => faces.TryGetValue(new DirectedArc(directed.Arc, !directed.IsReversed), out int j)
+                        && isLakeShore[j]))
+            {
+                continue;
+            }
+
+            Polygon polygon = this.CreatePolygon(arcGraph.Faces[i].Shell);
+            if (polygon.IsEmpty || (Math.Abs(polygon.Area) / polygon.Length >= MaximumSpeckAreaToLengthRatio))
+            {
+                continue;
+            }
+
+            isWater[i] = false;
+            ++specks;
+        }
+
+        Log.Information(
+            "Took {Specks} faces bounded only by lake shore for land, since no water lies beside them and "
+            + "they enclose less than {Ratio} on the area to length ratio.",
+            specks,
+            MaximumSpeckAreaToLengthRatio);
+
+        return isWater;
     }
 
     // A country can have several shapes over one face and they routinely overlap each
