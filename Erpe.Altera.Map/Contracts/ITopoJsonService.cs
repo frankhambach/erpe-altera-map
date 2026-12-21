@@ -19,11 +19,9 @@ public interface ITopoJsonService
 {
     // arcs is each arc's coordinates in the coordinates the file is written in, already
     // simplified where the output is a coarse one. The countries' rings name those same arcs, so
-    // simplifying an arc simplifies it for everything that refers to it at once. lineLayers are
-    // written after the polygon layers, over the same arcs, each line as it is given.
+    // simplifying an arc simplifies it for everything that refers to it at once.
     Task WriteAsync(
         IReadOnlyList<(string Name, IReadOnlyList<Country> Countries)> layers,
-        IReadOnlyList<(string Name, IReadOnlyList<Linework> Linework)> lineLayers,
         IReadOnlyDictionary<Arc, Coordinate[]> arcs,
         FileInfo file);
 }

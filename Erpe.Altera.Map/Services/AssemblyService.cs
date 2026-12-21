@@ -49,63 +49,21 @@ public sealed class AssemblyService : IAssemblyService
             owned.Add(face);
         }
 
-        // A country holds several faces wherever a substate border cuts through it, so the faces
-        // are dissolved back together - by walking the arcs that bound them rather than by
-        // unioning their geometry. The arcs that divide one of its own faces from another drop
-        // out, and what is left is strung into rings of the arcs' own coordinates. Nothing is
-        // recomputed, so a border cannot come out different from the one the neighbour on the far
-        // side is built from.
-        //
-        // Every country in one call, because the walk shares one index over the whole graph.
         Country[] owners = [.. countries];
-        IReadOnlyList<IReadOnlyList<DirectedArc[]>> dissolved = this.topologyService.DissolveFaces(
+
+        return this.Assemble(
             arcGraph,
+            owners,
             [.. owners.Select(country => byOwner.TryGetValue(country, out List<Face>? owned) ? owned : [])]);
+    }
 
-        // Which faces were lost can no longer be pinned on one of them: a country's boundary is
-        // now walked as a whole, so an invalid lobe belongs to the region and not to a face of it.
-        // What the caller needs this for is the allowance in 7 for boundary with one side to it,
-        // and giving it the whole country's faces keeps that allowance conservative. Nothing on
-        // this map reaches it - no country's boundary comes out invalid.
-        HashSet<Face> dropped = [];
-        double droppedArea = 0.0;
-        int assembled = 0;
-        for (int i = 0; i < owners.Length; ++i)
-        {
-            Country country = owners[i];
-            country.Shapes.Clear();
-            (Polygon Polygon, DirectedArc[][] Rings)[] shapes = [.. this.CreateShapes(dissolved[i])];
-            foreach ((Polygon polygon, DirectedArc[][] _) in shapes.Where(
-                         shape => !shape.Polygon.IsEmpty && !shape.Polygon.IsValid))
-            {
-                droppedArea += Math.Abs(polygon.Area);
-                dropped.UnionWith(byOwner[country]);
-            }
+    public IReadOnlyList<Face> Assemble(ArcGraph arcGraph, Country country, IReadOnlyCollection<Face> faces)
+    {
+        ArgumentNullException.ThrowIfNull(arcGraph);
+        ArgumentNullException.ThrowIfNull(country);
+        ArgumentNullException.ThrowIfNull(faces);
 
-            foreach (((Polygon polygon, DirectedArc[][] rings), int index) in shapes
-                         .Where(shape => !shape.Polygon.IsEmpty && shape.Polygon.IsValid)
-                         .Select((shape, index) => (shape, index)))
-            {
-                country.Shapes.Add(new Shape($"{country.Id}-{index}", polygon, rings));
-                ++assembled;
-            }
-        }
-
-        Log.Information(
-            "Assembled {Shapes} shapes for {Countries} countries by walking the arcs that bound their faces.",
-            assembled,
-            byOwner.Count);
-
-        if (dropped.Count > 0)
-        {
-            Log.Warning(
-                "{Dropped} faces belong to a boundary that crosses itself, covering {Area:0.0} square units, and "
-                + "were left out.",
-                dropped.Count,
-                droppedArea);
-        }
-
-        return [.. dropped];
+        return this.Assemble(arcGraph, [country], [faces]);
     }
 
     // Cuts a ring of arcs wherever it comes back to a node it has already been through, which is
@@ -146,6 +104,64 @@ public sealed class AssemblyService : IAssemblyService
         }
 
         return loops;
+    }
+
+    private IReadOnlyList<Face> Assemble(ArcGraph arcGraph, Country[] owners, IReadOnlyCollection<Face>[] sets)
+    {
+        // A country holds several faces wherever a substate border cuts through it, so the faces
+        // are dissolved back together - by walking the arcs that bound them rather than by
+        // unioning their geometry. The arcs that divide one of its own faces from another drop
+        // out, and what is left is strung into rings of the arcs' own coordinates. Nothing is
+        // recomputed, so a border cannot come out different from the one the neighbour on the far
+        // side is built from.
+        //
+        // Every country in one call, because the walk shares one index over the whole graph.
+        IReadOnlyList<IReadOnlyList<DirectedArc[]>> dissolved = this.topologyService.DissolveFaces(arcGraph, sets);
+
+        // Which faces were lost can no longer be pinned on one of them: a country's boundary is
+        // now walked as a whole, so an invalid lobe belongs to the region and not to a face of it.
+        // What the caller needs this for is the allowance in 7 for boundary with one side to it,
+        // and giving it the whole country's faces keeps that allowance conservative. Nothing on
+        // this map reaches it - no country's boundary comes out invalid.
+        HashSet<Face> dropped = [];
+        double droppedArea = 0.0;
+        int assembled = 0;
+        for (int i = 0; i < owners.Length; ++i)
+        {
+            Country country = owners[i];
+            country.Shapes.Clear();
+            (Polygon Polygon, DirectedArc[][] Rings)[] shapes = [.. this.CreateShapes(dissolved[i])];
+            foreach ((Polygon polygon, DirectedArc[][] _) in shapes.Where(
+                         shape => !shape.Polygon.IsEmpty && !shape.Polygon.IsValid))
+            {
+                droppedArea += Math.Abs(polygon.Area);
+                dropped.UnionWith(sets[i]);
+            }
+
+            foreach (((Polygon polygon, DirectedArc[][] rings), int index) in shapes
+                         .Where(shape => !shape.Polygon.IsEmpty && shape.Polygon.IsValid)
+                         .Select((shape, index) => (shape, index)))
+            {
+                country.Shapes.Add(new Shape($"{country.Id}-{index}", polygon, rings));
+                ++assembled;
+            }
+        }
+
+        Log.Information(
+            "Assembled {Shapes} shapes for {Countries} countries by walking the arcs that bound their faces.",
+            assembled,
+            sets.Count(set => set.Count > 0));
+
+        if (dropped.Count > 0)
+        {
+            Log.Warning(
+                "{Dropped} faces belong to a boundary that crosses itself, covering {Area:0.0} square units, and "
+                + "were left out.",
+                dropped.Count,
+                droppedArea);
+        }
+
+        return [.. dropped];
     }
 
     // Each shape as both the geometry and the arcs it is made of, so that the one can be written
