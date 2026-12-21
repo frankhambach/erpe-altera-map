@@ -78,9 +78,11 @@ internal sealed class ConvertCommand : Command
     // save it, and 6 is about how much of an island is left rather than whether it is left.
     private const int OpenArcMinimumPoints = 2;
 
-    private const double LowTolerance = 0.01;
+    private const double LowTolerance = 0.1;
 
-    private const double MediumTolerance = 0.001;
+    private const double MediumTolerance = 0.01;
+
+    private const double HighTolerance = 0.001;
 
     private const double SnapTolerance = 0.02;
 
@@ -569,6 +571,32 @@ internal sealed class ConvertCommand : Command
         ];
     }
 
+    // The national layer split by what a country is, the substates beside it, the zones and the land
+    // as a whole. The unitary states and the federations together are the national layer, so the two
+    // together are still a partition of the land, as the federal states are on their own and the
+    // landmasses are; and the unitary states and the federal states together are the combined output,
+    // a fourth. Each landmass is a geometry of its own, named by its shape, rather than the land one
+    // MultiPolygon: a landmass is the thing a reader of this layer asks about.
+    private static (string Name, IReadOnlyList<Country> Countries)[] GetTopoJsonLayers(
+        IEnumerable<Country> national,
+        IReadOnlyList<Country> substates,
+        IReadOnlyList<Country> economicZones,
+        IEnumerable<Country> landmasses)
+    {
+        return
+        [
+            ("Unitary States", [.. national.Where(country => country.Type == CountryType.UnitaryState)]),
+            ("Federated States", [.. national.Where(country => country.Type == CountryType.FederatedState)]),
+            ("Federal States", substates),
+            ("Exclusive Economic Zones", economicZones),
+            ("Landmasses",
+                [
+                    .. landmasses.SelectMany(country => country.Shapes)
+                        .Select(shape => new Country(shape.Id, CountryType.UnitaryState, [shape])),
+                ]),
+        ];
+    }
+
     // The coasts and lake shores of the land that no zone lies beside, each counted once and named
     // by the country whose land it bounds. Every shore was given a zone, so these are where there is
     // no water beside the land to put one in. On this map that is 10 arcs of 97 segments: 93 of
@@ -695,11 +723,18 @@ internal sealed class ConvertCommand : Command
     // Whether a ring is still a ring once those coordinates are gone, asked with the two tests
     // that actually drop one in Filter below, so that the floors cannot come to protect
     // something different from what is at risk.
+    //
+    // And still turning the way it did. A ring simplified inside out encloses something, but the
+    // other way round: the writers then turn it over as they would any ring, and what comes out is a
+    // hole whose arcs run against the land they bound. Two lakes did that at 0.1, each three lake
+    // shore arcs between three countries, at Skoltland and Auckland and at Muskigumee and Michigan.
+    // No country's ring showed it, since each walks a border as well and stays the right way round.
+    // The landmass's hole is the lake shore alone, and that showed it.
     private bool Survives(LinearRing ring, IReadOnlySet<(double X, double Y)> removed)
     {
         LinearRing? kept = this.Filter(ring, removed);
 
-        return (kept != null) && (Round(kept).GetWinding() != 0);
+        return (kept != null) && (Round(kept).GetWinding() == Round(ring).GetWinding());
     }
 
     // The countries with those coordinates taken out of them, and with whatever that leaves
@@ -1177,6 +1212,15 @@ internal sealed class ConvertCommand : Command
         }
 
         IReadOnlyList<Face> droppedNational = [.. beyondRim, .. this.assemblyService.Assemble(arcGraph, national)];
+
+        // The land as a whole: every face anyone owns, walked as one country, so that a landmass is
+        // the shape its coast encloses and a lake is a hole in it. By the arcs, as every other shape
+        // is, so a coast in it is the very arc the country beside it is made of; and the rim is not
+        // dissolved here either, so a landmass it crosses comes out a shape either side, as its
+        // countries do. Its type is never asked: it is written as a layer of its own and nothing
+        // else reads it.
+        Country landmass = new Country("Landmass", CountryType.UnitaryState);
+        this.assemblyService.Assemble(arcGraph, landmass, [.. arcGraph.Faces.Where(face => face.Owner != null)]);
         IReadOnlyList<Face> dropped = droppedNational;
 
         if (debugSvg)
@@ -1197,11 +1241,11 @@ internal sealed class ConvertCommand : Command
 
         // After both layers are assembled, since a stretch of rim is shared between them and
         // the copy a wrapped shape gets has to be the same copy in either.
-        IReadOnlyDictionary<Arc, double> offsets = this.rimService.Twin(arcGraph, countries);
+        IReadOnlyDictionary<Arc, double> offsets = this.rimService.Twin(arcGraph, [.. countries, landmass]);
 
         Dictionary<Coordinate, Coordinate> unprojected = new Dictionary<Coordinate, Coordinate>();
         this.UnprojectRim(arcGraph, sourceEnvelope, unprojected);
-        this.Unproject(countries, sourceEnvelope, unprojected, offsets);
+        this.Unproject([.. countries, landmass], sourceEnvelope, unprojected, offsets);
 
         // The economic zones after the land, so that what the two have in common - the shores, which
         // are the land's own arcs - comes out of the memo as the land has it, and a coast is written
@@ -1255,6 +1299,7 @@ internal sealed class ConvertCommand : Command
         substates = this.Filter(substates, keepEveryCoordinate, "the substate layer");
         written = this.Filter(written, keepEveryCoordinate, "the combined output");
         economicZones = this.Filter(economicZones, keepEveryCoordinate, "the economic zones");
+        Country[] landmasses = this.Filter([landmass], keepEveryCoordinate, "the landmasses");
 
         // After unprojecting and before writing, so that what is checked is as close to
         // what is written as it can be. Rounding to the output decimals happens as the file
@@ -1292,14 +1337,14 @@ internal sealed class ConvertCommand : Command
         // with two references instead of the same line written twice. It is also why out.json
         // carries segments used three times and this does not.
         await this.topoJsonService.WriteAsync(
-                [("countries", national), ("substates", substates), ("zones", economicZones)],
+                GetTopoJsonLayers(national, substates, economicZones, landmasses),
                 arcs,
                 GetTopoJsonFile(outFile, string.Empty))
             .ConfigureAwait(false);
 
         // The zones' rings as well as the land's. A zone's shell runs along the coast, and a floor
         // raised on a coast arc to keep a zone a ring keeps the land beside it the same shape.
-        (LinearRing Ring, DirectedArc[] Arcs)[] protectable = GetProtectable(countries.Concat(economicZones));
+        (LinearRing Ring, DirectedArc[] Arcs)[] protectable = GetProtectable([.. countries, .. economicZones, landmass]);
 
         // The coarse outputs are simplified by arc and not by polygon: which vertices go is
         // decided once for each arc, and then those coordinates are dropped wherever they
@@ -1308,6 +1353,7 @@ internal sealed class ConvertCommand : Command
         // the whole pipeline is built for.
         foreach ((string Suffix, double Tolerance) output in new[]
                      {
+                         (Suffix: "-high", Tolerance: HighTolerance),
                          (Suffix: "-medium", Tolerance: MediumTolerance),
                          (Suffix: "-low", Tolerance: LowTolerance),
                      })
@@ -1332,6 +1378,7 @@ internal sealed class ConvertCommand : Command
             Country[] simplifiedWritten = this.Filter(written, removed, "the combined output");
             await WriteGeoJsonAsync(simplifiedWritten, GetOutFile(outFile, output.Suffix)).ConfigureAwait(false);
             Country[] simplifiedZones = this.Filter(economicZones, removed, "the economic zones");
+            Country[] simplifiedLandmasses = this.Filter(landmasses, removed, "the landmasses");
             this.verificationService.VerifySharing(
                 [.. simplifiedWritten, .. simplifiedZones],
                 GetOneSidedAtSea(arcs, removed, droppedFaces, unbordered));
@@ -1341,17 +1388,12 @@ internal sealed class ConvertCommand : Command
             // The same rings over shorter arcs. Which vertices went was decided once per arc, so
             // dropping them from the arcs is the whole of simplifying the topology: no reference
             // changes and the two sides of a border stay the same line.
+            Dictionary<Arc, Coordinate[]> simplifiedArcs = arcs.ToDictionary(
+                pair => pair.Key,
+                pair => pair.Value.Where(coordinate => !removed.Contains((coordinate.X, coordinate.Y))).ToArray());
             await this.topoJsonService.WriteAsync(
-                    [
-                        ("countries", simplified),
-                        ("substates", simplifiedSubstates),
-                        ("zones", simplifiedZones),
-                    ],
-                    arcs.ToDictionary(
-                        pair => pair.Key,
-                        pair => pair.Value
-                            .Where(coordinate => !removed.Contains((coordinate.X, coordinate.Y)))
-                            .ToArray()),
+                    GetTopoJsonLayers(simplified, simplifiedSubstates, simplifiedZones, simplifiedLandmasses),
+                    simplifiedArcs,
                     GetTopoJsonFile(outFile, output.Suffix))
                 .ConfigureAwait(false);
         }

@@ -67,6 +67,32 @@ public class AssemblyServiceTests
 
     [AutoCustomizedData]
     [Test]
+    public void Assemble_ShouldDissolveTheFacesGiven_WhoeverOwnsThem(
+        CoordinateSequenceFactory coordinateSequenceFactory)
+    {
+        // The landmass: two countries' faces walked as one, their border dropping out, and neither
+        // country's ownership of its face touched.
+        GeometryFactory geometryFactory = CreateGeometryFactory(coordinateSequenceFactory);
+        (ArcGraph arcGraph, Arc border) = CreateDividedSquare(geometryFactory);
+        Country north = new Country("North", CountryType.UnitaryState);
+        Country south = new Country("South", CountryType.UnitaryState);
+        arcGraph.Faces[0].Owner = north;
+        arcGraph.Faces[1].Owner = south;
+        Country landmass = new Country("Landmass", CountryType.UnitaryState);
+
+        IReadOnlyList<Face> dropped = CreateService(geometryFactory).Assemble(arcGraph, landmass, [.. arcGraph.Faces]);
+
+        dropped.Should().BeEmpty();
+        Shape shape = landmass.Shapes.Should().ContainSingle().Subject;
+        shape.Id.Should().Be("Landmass-0");
+        shape.Polygon.Area.Should().BeApproximately(200.0, 1E-9, "both halves together");
+        shape.Rings.Should().ContainSingle().Which.Should().NotContain(directed => directed.Arc == border);
+        arcGraph.Faces.Select(face => face.Owner).Should().Equal(north, south);
+        north.Shapes.Should().BeEmpty("the countries themselves are not assembled");
+    }
+
+    [AutoCustomizedData]
+    [Test]
     public void Assemble_ShouldCarryTheLakeAsAHole_WhenTheCountryEnclosesAFaceNobodyOwns(
         CoordinateSequenceFactory coordinateSequenceFactory)
     {
@@ -204,6 +230,20 @@ public class AssemblyServiceTests
         ArcGraph arcGraph = new ArcGraph(coordinateSequenceFactory);
 
         Action action = () => CreateService(CreateGeometryFactory(coordinateSequenceFactory)).Assemble(arcGraph, null!);
+
+        action.Should().Throw<ArgumentNullException>();
+    }
+
+    [AutoCustomizedData]
+    [Test]
+    public void Assemble_ShouldThrowArgumentNullException_WhenTheFacesAreNull(
+        CoordinateSequenceFactory coordinateSequenceFactory)
+    {
+        ArcGraph arcGraph = new ArcGraph(coordinateSequenceFactory);
+        Country country = new Country("A", CountryType.UnitaryState);
+
+        Action action = () =>
+            CreateService(CreateGeometryFactory(coordinateSequenceFactory)).Assemble(arcGraph, country, null!);
 
         action.Should().Throw<ArgumentNullException>();
     }

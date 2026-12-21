@@ -59,6 +59,46 @@ public class FaceAssignmentServiceTests
 
     [AutoCustomizedData]
     [Test]
+    public void Assign_ShouldTakeTheSpeckForLand_WhenNoWaterLiesBesideIt(
+        CoordinateSequenceFactory coordinateSequenceFactory)
+    {
+        // A square of lake shore 0.01 across, 0.0025 on the area to length ratio, with land on
+        // every side: the noding's leftover where lake shore lines cross, not a lake.
+        GeometryFactory geometryFactory = CreateGeometryFactory(coordinateSequenceFactory);
+        ArcGraph arcGraph = new ArcGraph(coordinateSequenceFactory);
+        AddRing(arcGraph, coordinateSequenceFactory, 0, 0, 30);
+        AddRing(arcGraph, coordinateSequenceFactory, 10, 10, 0.01, ArcKind.Lake);
+        new TopologyService(geometryFactory).BuildFaces(arcGraph, 0.0, 0.0);
+        Country country = CreateCountry(geometryFactory, "Nowhere", 0, 0, 30);
+
+        new FaceAssignmentService(geometryFactory).Assign(arcGraph, [country], true);
+
+        arcGraph.Faces.Should().HaveCount(2);
+        arcGraph.Faces.Should().OnlyContain(face => face.Owner == country);
+    }
+
+    [AutoCustomizedData]
+    [Test]
+    public void Assign_ShouldLeaveTheSpeckWater_WhenItLiesInsideALake(
+        CoordinateSequenceFactory coordinateSequenceFactory)
+    {
+        // The same speck with the lake beside it is part of the lake already.
+        GeometryFactory geometryFactory = CreateGeometryFactory(coordinateSequenceFactory);
+        ArcGraph arcGraph = new ArcGraph(coordinateSequenceFactory);
+        AddRing(arcGraph, coordinateSequenceFactory, 0, 0, 30);
+        AddRing(arcGraph, coordinateSequenceFactory, 10, 10, 10, ArcKind.Lake);
+        AddRing(arcGraph, coordinateSequenceFactory, 15, 15, 0.01, ArcKind.Lake);
+        new TopologyService(geometryFactory).BuildFaces(arcGraph, 0.0, 0.0);
+        Country country = CreateCountry(geometryFactory, "Nowhere", 0, 0, 30);
+
+        new FaceAssignmentService(geometryFactory).Assign(arcGraph, [country], true);
+
+        arcGraph.Faces.Should().HaveCount(3);
+        arcGraph.Faces.Count(face => face.Owner == null).Should().Be(2, "the lake and the speck in it");
+    }
+
+    [AutoCustomizedData]
+    [Test]
     public void Assign_ShouldOwnTheIsland_WhenItLiesInsideALake(
         CoordinateSequenceFactory coordinateSequenceFactory)
     {
