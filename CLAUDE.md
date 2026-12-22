@@ -78,7 +78,7 @@ Everything until 7b happens in **SVG coordinates**, on the fixed precision grid 
 
 Step 6 runs once, over the countries the map is finally made of: the unitary states and the substates, with unclaimed faces absorbed into a neighbour of either kind. 7a then runs once per layer: the substates are assembled while the faces carry them, every substate's face is handed to its federation, and the national layer is assembled from that. From 7b on the two are carried together, and each output is written three times over — the national layer, the substate layer and the two combined, which is unitary states and substates and is a partition of the land like the other two. Steps 7e to 8 then repeat at tolerances of 0.001, 0.01 and 0.1 for the coarse outputs, written as `-high`, `-medium` and `-low`.
 
-`--debug-svg` writes seven files in the coordinates of the source map, framed on its own view box, through `IDiagnosticsService`: the arcs before and after face tracing, every face, and the faces left out; and for the economic zones their boundaries as found, before they are cut back to the water (`-zones`), the sea graph's arcs (`-water`) and its faces once the land's are taken out (`-sea`). Both arc files are written because 5a mints new identifiers as it splits arcs at their crossings, so anything the later reports name by number is absent from the earlier file.
+`--debug-svg` writes seven files, and one more of its faces for each thematic layer, in the coordinates of the source map, framed on its own view box, through `IDiagnosticsService`: the arcs before and after face tracing, every face, and the faces left out; and for the economic zones their boundaries as found, before they are cut back to the water (`-zones`), the sea graph's arcs (`-water`) and its faces once the land's are taken out (`-sea`). Both arc files are written because 5a mints new identifiers as it splits arcs at their crossings, so anything the later reports name by number is absent from the earlier file.
 
 ### The economic zones
 
@@ -114,14 +114,40 @@ Three things about it that are easy to get wrong:
 * **The boundaries are found in degrees and cut in the source map.** On the sphere because a distance is a distance there, as unit vectors (`SphereVector`) so nothing has a pole or a seam; in the source map's units because what they are cut against is the land as drawn, and every tolerance above is a drawing's.
 * **The sea graph is a graph of its own with the land's arcs in it.** It is made with `new ArcGraph(arcGraph)`, which shares the identifiers, so no arc of the sea can be mistaken for one of the land in a report or a debug file; and nothing in it nodes, merges or prunes, since that would change the land's arcs.
 
+### The thematic layers
+
+`--layer "<name>=<file>"`, any number of times, adds a thematic map to the four topologies as an object of its own, and to nothing else: there is no GeoJson of it. The coast and the lakes are the country map's, and what a thematic map has drawn there is thrown away. Without the option a run writes what it wrote before there was one, byte for byte.
+
+It runs **after the economic zones and the landmasses are assembled and before 7a'**. Cutting the shore before the zones would move them, since they are sampled along each shore arc by arc. So what was made of the whole arcs has the pieces put in afterwards: the shapes' rings by `ArcSplits.Apply`, and their polygons once unprojected.
+
+| What happens | Where |
+| --- | --- |
+| Read the one group whose identifier ends in `_Shapes`, a region per `data-name`, or per identifier less the level at its end. Nothing of the levels above is read | `ThematicLayerService.Read` |
+| Lay the regions' outlines on each other, each segment once, drop what runs along the shore within 0.002 units, and string the rest into arcs of `ArcKind.Region`, ending at every point on the shore | `ThematicBorders.AddChains` |
+| Node the borders against each other and nothing else, bring their ends to the shore, cut them wherever they cross it, and drop what is over water and what ends on nothing | `ThematicBorders.Fit`, `ITopologyService.NodeArcs` |
+| Cut the shore once for every map together. A cut adds a point on the segment that is there and moves none | `ShoreSplitter` |
+| Trace each map in a graph of its own, `new ArcGraph(arcGraph)` with the land's coast, lake and rim arcs in it, and keep the faces on the side of the shore the land's own faces walk | `ThematicLayerService.RemoveWater` |
+| Give each face the region a point inside it lies in, even-odd as the maps are drawn; one in none to the neighbour it shares the most border with; and a patch below 0.1 square units likewise, but never an island or all a region has | `RegionIndex`, `PatchMerger` |
+| Assemble the regions by walking the arcs, as 7a does, and carry them through 7b to 7h with the land | `IAssemblyService.Assemble` |
+| Check that the arcs bounding the layer from one side are exactly those bounding the landmasses, beside the sharing check | `VerificationService.VerifyCoverage` |
+
+Five things about it that were got wrong once:
+
+* **What counts as shore when asking for water** is every arc that does not have land on both sides, and not only those with land on one. The coast of a face left out at the rim has it on neither, and without it 835 units of border in the rows of Chukcha and Mammoth Island were taken for water, which gave a sixth of West Arctic to Alaska with every check still passing. The checks see a gap or an overlap and not a wrong name; comparing each region's area with its source is what found it.
+* **A border is cut where it crosses the shore beside its own end too.** One end of the climate map's 12,519 was brought to the wrong side of a corner of the coast and crossed it again 0.0006 units on, and the island it was on lost its largest face.
+* **The two edges of the map are one meridian**, so a point put into the rim on one is found by its longitude and latitude on the other. A point goes only into a ring whose own arcs have it.
+* **A cut shore is simplified whole as well as in its pieces**, and a coordinate goes only where both let it go. In pieces alone each went down to its own floor, and at 0.1 the countries lost 6520 points they keep without the layers, 560 of their rings more than half their area. The sharing checks saw nothing, since both sides lost the same.
+* **A layer's borders are never noded against the countries' or another layer's.** They share the shore and nothing else, or every layer would put points into every other's borders.
+
 ### The models
 
-* `Arc` — interior coordinates plus two *mutable* `Node` references, so welding can re-point an end without rebuilding anything. `GetFullCoordinates()` is start node + interior + end node. `IsClosed` is `StartNode == EndNode`. `ArcKind` is `Border`, `Substate`, `Coast`, `Lake` or `Rim`, and in the sea graph also `Median` or `Limit`.
+* `Arc` — interior coordinates plus two *mutable* `Node` references, so welding can re-point an end without rebuilding anything. `GetFullCoordinates()` is start node + interior + end node. `IsClosed` is `StartNode == EndNode`. `ArcKind` is `Border`, `Substate`, `Coast`, `Lake` or `Rim`, in the sea graph also `Median` or `Limit`, and in a thematic map's graph also `Region`.
 * `DirectedArc(Arc, bool IsReversed)` — a half-edge. `StartNode`/`EndNode` flip with `IsReversed`.
 * `Face(Shell, Holes)` — rings of `DirectedArc`, with an `Owner` once step 6 has run and a `LongitudeOffset` of ±360 once 5i has found it beyond the rim.
 * `ArcGraph` — the arcs, nodes and faces, and the only place identifiers are minted.
 * `Country` holds `Shape`s, and a `Shape` carries both its `Polygon` and the `DirectedArc` rings it was walked from. That is what lets the TopoJSON fall out of the graph rather than be recovered by comparing coordinates.
 * `Shore` — a coast or lake shore arc with its country, its coordinates in longitude and latitude, its face's offset and which way the land walks it. `ZoneBoundary` — a median line or a stretch of limit in longitude and latitude, with its two countries and which is on which side, a null right side being the high seas. `ZoneGraph` — the boundaries cut back to the water, as arcs of the sea graph, with the boundary each came from and the longitude and latitude each point was projected from.
+* `ThematicDrawing` — a thematic map as drawn, its regions as rings. `ThematicLayer` — the same fitted to the land: its graph and its regions, which are `Country` objects like any other. `ArcSplits` — the pieces each shore arc was cut into, and the points put into it.
 * `RingExtensions` — the single winding rule. `GetWinding()` answers 1 / −1 / 0, the 0 meaning "encloses nothing" within a band of 1e-12. **Both writers go through it** so neither can disagree with the other about a ring.
 
 The recurring discriminator across the whole pipeline is the **hydraulic radius**, area over perimeter: it has units of length and scales linearly, so it measures thinness and smallness at once and needs no separate area test. It tells lakes from gaps, real rings from slivers, needles from shapes, and collapsed stubs from corners.
@@ -132,12 +158,13 @@ The recurring discriminator across the whole pipeline is the **hydraulic radius*
 C:/Users/frank/.dotnet/dotnet.exe build Erpe.Altera.Map/Erpe.Altera.Map.csproj -v q --nologo
 C:/Users/frank/.dotnet/dotnet.exe test Erpe.Altera.Map.Tests/Erpe.Altera.Map.Tests.csproj --nologo -v q
 C:/Users/frank/.dotnet/dotnet.exe run --project Erpe.Altera.Map/Erpe.Altera.Map.csproj --no-build -- \
-  convert --in "C:/Users/frank/Downloads/Altera_Data_Generating_Map_20261014.svg" --out <dir>/map.json
+  convert --in "C:/Users/frank/Downloads/Altera_Data_Generating_Map_20261014.svg" --out <dir>/map.json \
+  --layer "Climate Zones=C:/Users/frank/Downloads/altera-climate-20261126-flat.svg"
 ```
 
 A full run is about four minutes, a minute and a half of it the economic zones. Write outputs to the scratchpad, not into the repo.
 
-**The test suite passes clean: 1067 tests, 0 failures.** It carried 44 failures for a long time — 43 `Unproject*` in `WinkelTripelProjectionServiceTests` and 1 `GetCoordinates*` in `SvgApproximationServiceTests` — but every one of them was a wrong expectation rather than a defect in the pipeline, and correcting them took the total from 1010 to 1008 by removing two tests that asserted nothing. **0 failing is the baseline now**; a failure is a real regression and none is expected, so do not wave one through as pre-existing, and say the total when reporting ("1067 passing, 0 failing").
+**The test suite passes clean: 1085 tests, 0 failures.** It carried 44 failures for a long time — 43 `Unproject*` in `WinkelTripelProjectionServiceTests` and 1 `GetCoordinates*` in `SvgApproximationServiceTests` — but every one of them was a wrong expectation rather than a defect in the pipeline, and correcting them took the total from 1010 to 1008 by removing two tests that asserted nothing. **0 failing is the baseline now**; a failure is a real regression and none is expected, so do not wave one through as pre-existing, and say the total when reporting ("1085 passing, 0 failing").
 
 ## Conventions that will fail the build if ignored
 
@@ -188,6 +215,14 @@ Measured on `Altera_Data_Generating_Map 20261022.svg`, the export of 22 October.
 * **0 clockwise shells and 0 counter-clockwise holes** — 6095 shells and 361 holes, all the right way round. Nothing reports this; it is checked by reading the written file.
 * **Every longitude lies in [-180, 180]**, in all three resolutions. Nine shapes are drawn past the rim. Anian-23 lies wholly beyond it and is taken round whole; the far parts of Anian-21, -22 and -43 are cut at the rim and taken round, 4 faces in all; the overshoots of Chukcha's and Mammoth Island's two halves land on the other half and are left out, 4 faces and 133.6 square units; Antarctica's hairlines along both edges are cut in 5c. Nothing reports the range either. The southern edge comes out at -89.999998 rather than -90, which is Newton's method's answer at the pole now that nothing rounds it.
 
+With the three thematic maps of 26 November and earlier, `altera-climate-20261126-flat.svg`, `Altera_Zoogeography_2026.svg` and `Altera_Phytogeography_2026.svg`, given as layers:
+
+* **30 climate zones, 47 zoogeographical and 169 phytogeographical ones, every one with ground**, in 22,035, 5271 and 5420 faces. All three cover the land without a gap, bounded by the same 19,746 arcs as the landmasses, with 0 segments unaccounted for, at every tolerance.
+* **Each region has the area it has in its source**, to 0.05% for the large ones and 0.73% for the worst, Perica of 91 square units. Nothing reports this; it is checked by reading the written file.
+* **2779 patches of the climate map were merged for their size**, 119 square units in all, and 13 and 14 of the other two. 183 pieces of its borders lay over water, 139.5 units, and 32 of 13 units ended on nothing.
+* **The shore is cut in 2195 arcs, with 12,944 points put into it.** The full-detail country, substate and zone files are those of a run without layers with those points added and nothing else changed. At 0.1 the combined file has 72,892 points against 55,488.
+* The topologies are 43.3, 10.2, 6.1 and 4.8 MB, against 22.9, 4.7, 2.5 and 1.7 without layers, most of it the climate map.
+
 The run finishes with **no errors**. Its 32 warnings are the per-case reports of what it corrected — 14 duplicated tracer stretches and 12 tracers cut back off the shore, each named with where it is — one that is the first open item below, and five from the economic zones: the 13 places, the 9 loose median ends and the 5 disputed faces of the second open item, 2 shore samples that coincided, and 625 pieces of boundary outvoted about their sides.
 
 Open:
@@ -198,6 +233,8 @@ Open:
 * **2 faces are claimed by more than one country**, both too small to be reported individually.
 * **One lake is drawn smaller by the substates** than by its country: 57.3 square units against 60.2, at about 1901, 1037 in the source map. That is the drawing and not the pipeline, which gives back every other lake the country shapes have.
 * **`Unproject` answers in radians near the centre of the map.** Within about 0.00006 degrees of longitude 0, latitude 0 its Newton step has no denominator, and the fallback returns the iterate unconverted and put on the grid. Nothing on this map lies there, and the run logs it as an error if anything does.
+* **54 patches of the climate map's land are in no zone** and go to a neighbour: 32.9 square units, nearly all of it at ten spots in Australia around 4300, 3600 in the source map, each bordering ET only. The map is to be put right there.
+* **The biomes map is not in yet.** It should need no code, only a `--layer`, if it has a group ending in `_Shapes` like the others.
 * **A hidden group would still be read.** The visibility rule asks the element, not its ancestors, and hiding a whole layer is what Illustrator does.
 
 Known input errors are fixed in the source SVG by the user, not worked around here — duplicate Martinique and Iouanorre shapes went that way, as did an island present in the Substates layer but missing from the Country layer, and the tracer whose absence left Iveria and Ossetia sharing a face was drawn on 15 October, which took the arcs separating nothing from 4 to 1. Hiding an element counts as saying it is not part of the map: two hidden paths in `Border_Tracers` took the last of those away.

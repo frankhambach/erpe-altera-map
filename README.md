@@ -29,6 +29,18 @@ Every unitary state and substate with a shore is given its exclusive economic zo
 4. **Cut them back to the water** in the source map, and fix each median line to the land's own node where the two countries' shores meet, so that zone and land are bounded by the same point.
 5. **Trace the sea** from those lines, the coasts and the antimeridian — the coasts being the land's own arcs — give each face the country its boundary speaks for, and assemble each zone by walking the arcs, as step 7 does the land. A coast is then one arc with the land on one side and the zone on the other.
 
+### Thematic layers
+
+Any number of thematic maps — climate zones, zoogeographical or phytogeographical ones — can be added to the topology as layers of their own. Each covers exactly the land the countries cover, without a gap: the coasts and the lakes are always the country map's, whatever the thematic map has drawn, and the coast in such a layer is the very same arcs as the countries' coast.
+
+1. **Read the regions** and lay their outlines on each other, so that the line two regions share is there once. What runs along the country map's shore is dropped, since the shore is there already, and the rest is the borders between the regions.
+2. **Fit the borders to the land.** A border that ends beside the shore is given an end on it, one that crosses the shore is cut there and the part over water dropped, and so is one that ends on nothing.
+3. **Cut the shore** where the borders of any of the maps meet it. A cut adds a point on the line that is there and moves none, so the countries keep their shape.
+4. **Trace each map** on its own, over the land's shores, and give each face the region a point inside it lies in. A face in no region goes to the neighbour it shares the most border with, and so does a patch below 0.1 square units of the source map, about 4 km², unless it is an island or all its region has.
+5. **Assemble** each region by walking the arcs, and check that what bounds the layer is arc for arc what bounds the land.
+
+The borders of a layer share no points with the countries' borders or with another layer's, only the shore.
+
 The algorithms the pipeline rests on:
 
 * [De Casteljau's algorithm](https://en.wikipedia.org/wiki/De_Casteljau%27s_algorithm) for approximating bezier curves in the vector file with lines, as GIS does not handle curves.
@@ -44,11 +56,12 @@ The algorithms the pipeline rests on:
 Converts an SVG world map into GeoJson and TopoJSON. This expects the SVG file to contain an SVG group with the ID `Rim` containing the outline of the projected world map. The rim frames the map, fixing where the projection lies on the page; the antimeridian the land is cut along is traced from the projection itself, so editing the drawn rim does not move the cut. Only shapes within SVG groups with IDs `Country_Shapes` or `Substate_Shapes` will be converted to GIS data, and the border network comes from the groups `Border_Tracers` and `Substate_Tracers`.
 
 ```
-erpe-altera-map convert --in <file> --out <file> [--debug-svg]
+erpe-altera-map convert --in <file> --out <file> [--layer <name>=<file>]... [--debug-svg]
 ```
 
 * `--in` The SVG file to read country shapes from.
 * `--out` The path of the GeoJson file to write. Several files are written beside it, named after it.
+* `--layer` A thematic map to add to the topologies, as the name of the layer and the SVG file, such as `--layer "Climate Zones=climate.svg"`. Can be given more than once. The map has to be drawn on the same page as the country map, with its regions in the one group whose ID ends in `_Shapes`. A region is named by its `data-name`, or else by its ID without the level at its end; underscores become spaces.
 * `--debug-svg` Also write the intermediate stages of the conversion beside the output as SVG.
 
 Writing `--out map.json` produces:
@@ -60,7 +73,7 @@ Writing `--out map.json` produces:
 | `map-only-substates.json` | the substate layer alone, likewise |
 | `map-high.json`, `map-medium.json`, `map-low.json` | the same at simplification tolerances of 0.001, 0.01 and 0.1 degrees |
 | `map-zones.json`, `map-zones-high.json`, `map-zones-medium.json`, `map-zones-low.json` | the exclusive economic zones, 200 nautical miles out to sea and over the lakes, divided by median lines where two countries' zones meet: one per unitary state and one per substate, at each detail level. With the land they are a partition of everything within 200 nautical miles of a shore, a coast written with the same coordinates on either side |
-| `map.topojson`, `map-high.topojson`, `map-medium.topojson`, `map-low.topojson` | one topology per detail level, its objects sharing one set of arcs: `Unitary States` and `Federated States`, which together are the national layer; `Federal States`, the substates; `Exclusive Economic Zones`; and `Landmasses`, the land as a whole with the lakes as holes, one polygon per landmass or island, cut at the antimeridian as the countries are and made of the very arcs the countries' coasts are |
+| `map.topojson`, `map-high.topojson`, `map-medium.topojson`, `map-low.topojson` | one topology per detail level, its objects sharing one set of arcs: `Unitary States` and `Federated States`, which together are the national layer; `Federal States`, the substates; `Exclusive Economic Zones`; and `Landmasses`, the land as a whole with the lakes as holes, one polygon per landmass or island, cut at the antimeridian as the countries are and made of the very arcs the countries' coasts are. Then one object for each `--layer`, under the name it was given |
 
 The TopoJSON is not derived from the GeoJson by comparing coordinates — it falls out of the arc graph directly, which is what the graph was built for. The two agree about every country, including which way round each ring is wound.
 
@@ -75,6 +88,8 @@ With `--debug-svg`, seven further files are written **in the coordinates of the 
 | `map-zones.svg` | the economic zones' median lines and limits as found on the sphere, over land as well as water |
 | `map-water.svg` | the sea graph: the zone boundaries cut back to the water, the shores and the rim |
 | `map-sea.svg` | the faces of the sea graph once the land's are taken out: the zones and the high seas |
+
+And for each `--layer` a file named after it, such as `map-Climate-Zones.svg`, with the faces the layer was traced into.
 
 The two arc files are both written because step 5 mints new arc identifiers as it splits arcs at their crossings: anything the later reports name by number is absent from the earlier file.
 

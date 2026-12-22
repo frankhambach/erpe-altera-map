@@ -118,6 +118,53 @@ public sealed class VerificationService : IVerificationService
         return inside.Count;
     }
 
+    public int VerifyCoverage(string layer, IEnumerable<Country> land, IEnumerable<Country> regions)
+    {
+        ArgumentNullException.ThrowIfNull(land);
+        ArgumentNullException.ThrowIfNull(regions);
+
+        HashSet<DirectedArc> outline = GetOutline(land);
+        HashSet<DirectedArc> covered = GetOutline(regions);
+        DirectedArc[] uncovered = [.. outline.Where(directed => !covered.Contains(directed))];
+        DirectedArc[] beyond = [.. covered.Where(directed => !outline.Contains(directed))];
+        if ((uncovered.Length + beyond.Length) > 0)
+        {
+            Log.Error(
+                "{Layer} does not cover the land: {Uncovered} arcs of the land's outline bound none of its regions and "
+                + "{Beyond} arcs bound its regions and not the land: {Which}.",
+                layer,
+                uncovered.Length,
+                beyond.Length,
+                string.Join(
+                    ", ",
+                    uncovered.Concat(beyond).Take(MaximumReported).Select(directed => $"{directed.Arc.Kind} {directed.Arc.Id}")));
+        }
+        else
+        {
+            Log.Information(
+                "{Layer} covers the land without a gap: the {Arcs} arcs that bound its regions from one side are the "
+                + "land's own outline.",
+                layer,
+                outline.Count);
+        }
+
+        return uncovered.Length + beyond.Length;
+    }
+
+    // What bounds the shapes together, as the side of each arc they lie on: every arc walked from
+    // one side only.
+    private static HashSet<DirectedArc> GetOutline(IEnumerable<Country> countries)
+    {
+        HashSet<DirectedArc> walked =
+        [
+            .. countries.SelectMany(country => country.Shapes)
+                .SelectMany(shape => shape.Rings)
+                .SelectMany(ring => ring),
+        ];
+
+        return [.. walked.Where(directed => !walked.Contains(new DirectedArc(directed.Arc, !directed.IsReversed)))];
+    }
+
     // Each shape of the one set that has a point inside it inside a shape of the other, named with
     // the shape it lies in.
     private static IEnumerable<string> FindInside(Country[] shapes, Country[] others, string kind)

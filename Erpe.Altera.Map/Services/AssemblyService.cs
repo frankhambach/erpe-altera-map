@@ -11,6 +11,8 @@ using Erpe.Altera.Map.Contracts;
 using Erpe.Altera.Map.Models;
 
 using NetTopologySuite.Geometries;
+using NetTopologySuite.Geometries.Prepared;
+using NetTopologySuite.Index.Strtree;
 
 using Serilog;
 
@@ -211,10 +213,20 @@ public sealed class AssemblyService : IAssemblyService
         }
         else
         {
+            // Indexed, and prepared when first asked, because the holes of a climate zone are the
+            // thousands of patches of others inside it and its shells are thousands as well.
             Polygon[] lobes = [.. shells.Select(shell => this.geometryFactory.CreatePolygon(shell.Ring))];
+            double[] areas = [.. lobes.Select(lobe => lobe.Area)];
+            IPreparedGeometry?[] prepared = new IPreparedGeometry?[lobes.Length];
+            STRtree<int> index = new STRtree<int>();
+            for (int i = 0; i < lobes.Length; ++i)
+            {
+                index.Insert(lobes[i].EnvelopeInternal, i);
+            }
+
             foreach ((LinearRing hole, DirectedArc[] arcs) in holes)
             {
-                int best = this.FindEnclosing(lobes, hole);
+                int best = this.FindEnclosing(lobes, areas, prepared, index, hole);
                 if (best >= 0)
                 {
                     byLobe[best].Add((hole, arcs));
@@ -233,23 +245,29 @@ public sealed class AssemblyService : IAssemblyService
     // drawn with its node on the coast beside it, and asked of that vertex alone it was enclosed by
     // nothing and left out: the zone round it was written with no hole there. ITopologyService
     // places an outline among the faces the same way.
-    private int FindEnclosing(Polygon[] lobes, LinearRing hole)
+    private int FindEnclosing(
+        Polygon[] lobes,
+        double[] areas,
+        IPreparedGeometry?[] prepared,
+        STRtree<int> index,
+        LinearRing hole)
     {
         foreach (Coordinate vertex in hole.Coordinates)
         {
             Point test = this.geometryFactory.CreatePoint(vertex);
             int best = -1;
             bool isTouching = false;
-            for (int i = 0; i < lobes.Length; ++i)
+            foreach (int i in index.Query(new Envelope(vertex)).Order())
             {
-                if (lobes[i].Contains(test))
+                prepared[i] ??= PreparedGeometryFactory.Prepare(lobes[i]);
+                if (prepared[i]!.Contains(test))
                 {
-                    if ((best < 0) || (lobes[i].Area < lobes[best].Area))
+                    if ((best < 0) || (areas[i] < areas[best]))
                     {
                         best = i;
                     }
                 }
-                else if (lobes[i].Covers(test))
+                else if (prepared[i]!.Covers(test))
                 {
                     isTouching = true;
                 }

@@ -66,6 +66,7 @@ internal static class Program
             services.AddTransient<IRimService, RimService>();
             services.AddTransient<IEconomicZoneService, EconomicZoneService>();
             services.AddTransient<IZoneAssemblyService, ZoneAssemblyService>();
+            services.AddTransient<IThematicLayerService, ThematicLayerService>();
             services.AddTransient<Command, ConvertCommand>();
 
             ServiceProvider serviceProvider = services.BuildServiceProvider();

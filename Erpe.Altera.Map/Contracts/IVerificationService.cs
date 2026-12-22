@@ -31,4 +31,10 @@ public interface IVerificationService
     // for still has every segment of its coast used once, as a coast should be. Answers how many
     // shapes lie inside one of the other kind.
     int VerifyDisjoint(IEnumerable<Country> land, IEnumerable<Country> zones);
+
+    // That the regions of a thematic layer cover the land and nothing else: that what bounds them
+    // together is arc for arc what bounds the land. With VerifySharing finding no segment used three
+    // times or from one side twice, that leaves no gap and no overlap. Answers how many arcs bound
+    // the one and not the other.
+    int VerifyCoverage(string layer, IEnumerable<Country> land, IEnumerable<Country> regions);
 }

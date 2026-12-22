@@ -48,6 +48,8 @@ public sealed class DiagnosticsService : IDiagnosticsService
 
     private const string NodeColour = "#000000";
 
+    private const string RegionColour = "#6d4c41";
+
     // The projection's own frame, drawn under everything else and in a grey that stays out of
     // the way: it is there to say where on the map you are, not to be read.
     private const string RimColour = "#78909c";
@@ -201,6 +203,7 @@ public sealed class DiagnosticsService : IDiagnosticsService
             (ArcKind.Rim, "rim"),
             (ArcKind.Limit, "limits"),
             (ArcKind.Median, "medians"),
+            (ArcKind.Region, "regions"),
         ];
 
         List<string> lines = [];
@@ -325,6 +328,7 @@ public sealed class DiagnosticsService : IDiagnosticsService
                 ArcKind.Rim => RimColour,
                 ArcKind.Limit => LimitColour,
                 ArcKind.Median => MedianColour,
+                ArcKind.Region => RegionColour,
                 _ => NodeColour,
             };
     }
