@@ -195,13 +195,17 @@ public sealed class RimService : IRimService
     // inside the eastern rim meets it at 180 and the wrapped shape at -180. One copy is shared
     // by every wrapped shape along a stretch of rim, in either layer, so the two layers still
     // agree about it.
-    public IReadOnlyDictionary<Arc, double> Twin(ArcGraph arcGraph, IEnumerable<Country> countries)
+    public IReadOnlyDictionary<Arc, double> Twin(
+        ArcGraph arcGraph,
+        IEnumerable<Country> countries,
+        IEnumerable<Face> faces)
     {
         ArgumentNullException.ThrowIfNull(arcGraph);
         ArgumentNullException.ThrowIfNull(countries);
+        ArgumentNullException.ThrowIfNull(faces);
 
         Dictionary<Arc, double> offsets = [];
-        foreach (Face face in arcGraph.Faces)
+        foreach (Face face in faces)
         {
             foreach (DirectedArc directed in face.Holes.Prepend(face.Shell)
                          .SelectMany(ring => ring)

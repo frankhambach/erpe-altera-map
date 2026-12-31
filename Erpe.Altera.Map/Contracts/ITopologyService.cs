@@ -23,6 +23,11 @@ public interface ITopologyService
     // Returns how many outlines enclose no face.
     int TraceFaces(ArcGraph arcGraph);
 
+    // Cuts arcs wherever two of them meet away from a node and brings together the nodes that lie on
+    // one point, as 5a and 5b do, and no more. For lines that have yet to be put in a graph with the
+    // shore. Returns how many crossings there were.
+    int NodeArcs(ArcGraph arcGraph);
+
     LinearRing Close(CoordinateSequence coordinateSequence);
 
     // The boundary of each given set of faces, walked as rings of the arcs it is made of. Every

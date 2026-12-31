@@ -284,6 +284,18 @@ public sealed class TopologyService : ITopologyService
             [.. rings.Where(ring => ring.SignedArea <= 0.0)]);
     }
 
+    public int NodeArcs(ArcGraph arcGraph)
+    {
+        ArgumentNullException.ThrowIfNull(arcGraph);
+
+        int crossings = this.NodeCrossings(arcGraph);
+        ContractDegenerateArcs(arcGraph, this.geometryFactory.PrecisionModel);
+        MergeCoincidentNodes(arcGraph);
+        RemoveDegenerateArcs(arcGraph, this.geometryFactory.PrecisionModel);
+
+        return crossings;
+    }
+
     public LinearRing Close(CoordinateSequence coordinateSequence)
     {
         ArgumentNullException.ThrowIfNull(coordinateSequence);

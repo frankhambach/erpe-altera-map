@@ -30,4 +30,8 @@ public enum ArcKind
     // The outer edge of an economic zone, 200 nautical miles from the nearest shore, beyond which
     // the water belongs to nobody.
     Limit,
+
+    // The border between two regions of a thematic map, such as two climate zones. Only ever in
+    // that map's own graph, never among the countries' borders.
+    Region,
 }

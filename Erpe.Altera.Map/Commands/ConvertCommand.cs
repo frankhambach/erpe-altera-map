@@ -6,6 +6,7 @@ namespace Erpe.Altera.Map.Commands;
 using System;
 using System.Collections.Generic;
 using System.CommandLine;
+using System.CommandLine.Parsing;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -84,6 +85,10 @@ internal sealed class ConvertCommand : Command
 
     private const double HighTolerance = 0.001;
 
+    // How far two view boxes may be apart and be the same page. They are written to seven decimals
+    // by one export and to thirteen by another.
+    private const double PageTolerance = 0.001;
+
     private const double SnapTolerance = 0.02;
 
     // How far two loose arc ends may be apart and still be taken for the same point, in SVG
@@ -115,6 +120,26 @@ internal sealed class ConvertCommand : Command
     // and 5.0 produce identical output down to the face count. The remaining one is a
     // drawing error to be fixed in the map rather than reached for.
     private const double SplitTolerance = 3.0;
+
+    private const string UnitaryStatesLayer = "Unitary States";
+
+    private const string FederatedStatesLayer = "Federated States";
+
+    private const string FederalStatesLayer = "Federal States";
+
+    private const string EconomicZonesLayer = "Exclusive Economic Zones";
+
+    private const string LandmassesLayer = "Landmasses";
+
+    // The layers that are always there, whose names a thematic one cannot take.
+    private static readonly string[] CountryLayers =
+    [
+        UnitaryStatesLayer,
+        FederatedStatesLayer,
+        FederalStatesLayer,
+        EconomicZonesLayer,
+        LandmassesLayer,
+    ];
 
     private static readonly JsonSerializerOptions JsonSerializerOptions = new JsonSerializerOptions
         {
@@ -157,6 +182,8 @@ internal sealed class ConvertCommand : Command
 
     private readonly ISvgApproximationService svgApproximationService;
 
+    private readonly IThematicLayerService thematicLayerService;
+
     private readonly ITopologyService topologyService;
 
     private readonly ITracerService tracerService;
@@ -181,6 +208,7 @@ internal sealed class ConvertCommand : Command
         IRimService rimService,
         IEconomicZoneService economicZoneService,
         IZoneAssemblyService zoneAssemblyService,
+        IThematicLayerService thematicLayerService,
         GeometryFactory geometryFactory)
         : base("convert", "Convert an SVG world map to GeoJson.")
     {
@@ -199,6 +227,7 @@ internal sealed class ConvertCommand : Command
         this.rimService = rimService;
         this.economicZoneService = economicZoneService;
         this.zoneAssemblyService = zoneAssemblyService;
+        this.thematicLayerService = thematicLayerService;
         this.geometryFactory = geometryFactory;
 
         Option<FileInfo> inOption = new("--in", "The SVG file to read country shapes from.");
@@ -207,10 +236,53 @@ internal sealed class ConvertCommand : Command
             "--debug-svg",
             "Write the coastline, the welded borders, the faces and the dropped faces beside the output as SVG.");
 
+        Option<LayerSource[]> layerOption = new(
+            "--layer",
+            ParseLayers,
+            false,
+            "A thematic map to add to the TopoJSON as a layer, as <name>=<SVG file>. Can be given more than once.")
+            {
+                Arity = ArgumentArity.ZeroOrMore,
+            };
+
         this.AddOption(inOption);
         this.AddOption(outOption);
         this.AddOption(debugOption);
-        this.SetHandler(this.HandleAsync, inOption, outOption, debugOption);
+        this.AddOption(layerOption);
+        this.SetHandler(this.HandleAsync, inOption, outOption, debugOption, layerOption);
+    }
+
+    // Checked before anything is read, since a mistyped path found at the end of the land costs the
+    // whole of the land's run.
+    private static LayerSource[] ParseLayers(ArgumentResult result)
+    {
+        List<LayerSource> layers = [];
+        foreach (string value in result.Tokens.Select(token => token.Value))
+        {
+            int index = value.IndexOf('=', StringComparison.Ordinal);
+            if ((index <= 0) || (index == (value.Length - 1)))
+            {
+                result.ErrorMessage = $"'{value}' is not a layer: it takes <name>=<SVG file>.";
+                return [];
+            }
+
+            LayerSource layer = new LayerSource(value[..index].Trim(), new FileInfo(value[(index + 1)..].Trim()));
+            if (!layer.File.Exists)
+            {
+                result.ErrorMessage = $"There is no file '{layer.File.FullName}' for the layer '{layer.Name}'.";
+                return [];
+            }
+
+            if (CountryLayers.Contains(layer.Name) || layers.Exists(other => other.Name == layer.Name))
+            {
+                result.ErrorMessage = $"There is a layer called '{layer.Name}' already.";
+                return [];
+            }
+
+            layers.Add(layer);
+        }
+
+        return [.. layers];
     }
 
     private static (string Name, CountryType Type)? GetName(SvgElement element, SvgElement[] shapesElements)
@@ -509,6 +581,61 @@ internal sealed class ConvertCommand : Command
         }
     }
 
+    // The points a cut put into the shore, put into every shape that runs along it: the countries, the
+    // substates, the landmasses and the zones were made while the shore was whole. In longitude and
+    // latitude, since that is where all of them have the same numbers for it, and for either side
+    // of the rim, since a shape taken round it has the same shore 360 degrees away.
+    //
+    // Nothing else about a shape changes. With the points taken out again the country files are the
+    // ones a run without thematic maps writes.
+    private static void Insert(
+        IEnumerable<Country> countries,
+        Dictionary<Arc, Coordinate[]> arcs,
+        Dictionary<(double X, double Y, double NextX, double NextY), Coordinate[]> inserted)
+    {
+        if (inserted.Count == 0)
+        {
+            return;
+        }
+
+        foreach (Shape shape in countries.SelectMany(country => country.Shapes))
+        {
+            shape.Polygon = shape.Polygon.Factory.CreatePolygon(
+                Insert(shape.Polygon.Shell, shape.Rings[0], arcs, inserted),
+                [.. shape.Polygon.Holes.Select((hole, i) => Insert(hole, shape.Rings[i + 1], arcs, inserted))]);
+        }
+    }
+
+    // Only the points the ring's own arcs have. The two edges of the map are one meridian and have
+    // the same latitudes, so a cut in the one is found by its numbers in the other as well: it put
+    // 11 points into Chukcha and Mammoth Island where the rim they meet had not been cut.
+    private static LinearRing Insert(
+        LinearRing ring,
+        DirectedArc[] boundary,
+        Dictionary<Arc, Coordinate[]> arcs,
+        Dictionary<(double X, double Y, double NextX, double NextY), Coordinate[]> inserted)
+    {
+        Coordinate[] coordinates = ring.CoordinateSequence.ToCoordinateArray();
+        HashSet<(double X, double Y)>? own = null;
+        List<Coordinate> result = [coordinates[0]];
+        for (int i = 1; i < coordinates.Length; ++i)
+        {
+            Coordinate start = coordinates[i - 1];
+            Coordinate end = coordinates[i];
+            if (inserted.TryGetValue((start.X, start.Y, end.X, end.Y), out Coordinate[]? between))
+            {
+                own ??= [.. boundary.SelectMany(directed => arcs[directed.Arc]).Select(point => (point.X, point.Y))];
+                result.AddRange(
+                    between.Where(coordinate => own.Contains((coordinate.X, coordinate.Y)))
+                        .Select(coordinate => coordinate.Copy()));
+            }
+
+            result.Add(end);
+        }
+
+        return result.Count == coordinates.Length ? ring : ring.Factory.CreateLinearRing([.. result]);
+    }
+
     private static int CountRings(IEnumerable<Country> countries)
     {
         return countries.SelectMany(country => country.Shapes)
@@ -576,24 +703,27 @@ internal sealed class ConvertCommand : Command
     // together are still a partition of the land, as the federal states are on their own and the
     // landmasses are; and the unitary states and the federal states together are the combined output,
     // a fourth. Each landmass is a geometry of its own, named by its shape, rather than the land one
-    // MultiPolygon: a landmass is the thing a reader of this layer asks about.
+    // MultiPolygon: a landmass is the thing a reader of this layer asks about. The thematic layers
+    // come last, each a partition of the land of its own.
     private static (string Name, IReadOnlyList<Country> Countries)[] GetTopoJsonLayers(
         IEnumerable<Country> national,
         IReadOnlyList<Country> substates,
         IReadOnlyList<Country> economicZones,
-        IEnumerable<Country> landmasses)
+        IEnumerable<Country> landmasses,
+        IEnumerable<(string Name, Country[] Regions)> thematic)
     {
         return
         [
-            ("Unitary States", [.. national.Where(country => country.Type == CountryType.UnitaryState)]),
-            ("Federated States", [.. national.Where(country => country.Type == CountryType.FederatedState)]),
-            ("Federal States", substates),
-            ("Exclusive Economic Zones", economicZones),
-            ("Landmasses",
+            (UnitaryStatesLayer, [.. national.Where(country => country.Type == CountryType.UnitaryState)]),
+            (FederatedStatesLayer, [.. national.Where(country => country.Type == CountryType.FederatedState)]),
+            (FederalStatesLayer, substates),
+            (EconomicZonesLayer, economicZones),
+            (LandmassesLayer,
                 [
                     .. landmasses.SelectMany(country => country.Shapes)
                         .Select(shape => new Country(shape.Id, CountryType.UnitaryState, [shape])),
                 ]),
+            .. thematic.Select(layer => (layer.Name, (IReadOnlyList<Country>)layer.Regions)),
         ];
     }
 
@@ -689,11 +819,19 @@ internal sealed class ConvertCommand : Command
     // second pass here putting the node coordinates back afterwards, and the shared-coordinate
     // rule covers them: no arc offers up its own ends, so some carrier always declines them.
     //
+    // A shore the thematic maps have cut is given whole as well as in its pieces, so that a
+    // coordinate goes only where both let it go: the countries keep what they keep without those maps,
+    // since a cut lies on the line it was put into and is the first thing to go from it - all but 50
+    // of 55,488 points at 0.1, which a floor raised on the whole arc had kept.
+    // In pieces alone, each down to as little as its own floor, an islet of Hassia's cut three times
+    // went from 0.0047 square degrees at 0.01 to 1e-8.
+    //
     // On this map it raises 4 arcs at 0.01 and none at 0.001, in one round: Gibraltar's border
     // and coast and Macau's, which are the two rings that come out as a line otherwise.
     private HashSet<(double X, double Y)> SelectRemoved(
         Dictionary<Arc, Coordinate[]> arcs,
         (LinearRing Ring, DirectedArc[] Arcs)[] rings,
+        ArcSplits splits,
         double tolerance)
     {
         Arc[] ordered = [.. arcs.Keys];
@@ -704,6 +842,9 @@ internal sealed class ConvertCommand : Command
                 [
                     .. ordered.Select(
                         arc => (arcs[arc], arc.IsClosed ? ClosedArcMinimumPoints : OpenArcMinimumPoints)),
+                    .. splits.Pieces.Select(
+                        pair => (pair.Value.SelectMany((part, i) => arcs[part].Skip(i > 0 ? 1 : 0)).ToArray(),
+                            pair.Key.IsClosed ? ClosedArcMinimumPoints : OpenArcMinimumPoints)),
                 ],
                 [.. rings.Select(pair => pair.Arcs.Select(directed => indexes[directed.Arc]).Distinct().ToArray())],
                 (ring, dropped) => this.Survives(rings[ring].Ring, dropped),
@@ -730,11 +871,17 @@ internal sealed class ConvertCommand : Command
     // shore arcs between three countries, at Skoltland and Auckland and at Muskigumee and Michigan.
     // No country's ring showed it, since each walks a border as well and stays the right way round.
     // The landmass's hole is the lake shore alone, and that showed it.
+    //
+    // Asked of the ring as it is held as well as of the ring as it will be written, since the writers
+    // turn it by the first and a reader sees the second. Rounding turns a ring over where it is thin
+    // enough: 0.03 degrees long and 1e-8 square degrees did.
     private bool Survives(LinearRing ring, IReadOnlySet<(double X, double Y)> removed)
     {
         LinearRing? kept = this.Filter(ring, removed);
 
-        return (kept != null) && (Round(kept).GetWinding() == Round(ring).GetWinding());
+        return (kept != null)
+            && (kept.Coordinates.GetWinding() == ring.Coordinates.GetWinding())
+            && (Round(kept).GetWinding() == Round(ring).GetWinding());
     }
 
     // The countries with those coordinates taken out of them, and with whatever that leaves
@@ -938,6 +1085,56 @@ internal sealed class ConvertCommand : Command
         }
     }
 
+    // The points put into the shore by the segment they were put into, both ways along it, in
+    // longitude and latitude and for either side of the rim.
+    private Dictionary<(double X, double Y, double NextX, double NextY), Coordinate[]> GetInserted(
+        ArcSplits splits,
+        Envelope sourceEnvelope,
+        Dictionary<Coordinate, Coordinate> unprojected)
+    {
+        Dictionary<(double X, double Y, double NextX, double NextY), Coordinate[]> inserted = [];
+        foreach ((Coordinate start, Coordinate end, IReadOnlyList<Coordinate> between) in splits.Inserted)
+        {
+            foreach (double offset in new[] { 0.0, -360.0, 360.0 })
+            {
+                Coordinate[] line =
+                [
+                    .. between.Prepend(start)
+                        .Append(end)
+                        .Select(coordinate => this.Unproject(coordinate, sourceEnvelope, unprojected, offset)),
+                ];
+                inserted[(line[0].X, line[0].Y, line[^1].X, line[^1].Y)] = line[1..^1];
+                inserted[(line[^1].X, line[^1].Y, line[0].X, line[0].Y)] = [.. line[1..^1].Reverse()];
+            }
+        }
+
+        return inserted;
+    }
+
+    // The thematic maps, which have to be drawn on the country map's own page: nothing in them says
+    // where on it the land lies but where it is drawn.
+    private ThematicDrawing[] ReadLayers(IEnumerable<LayerSource> layers, Envelope view)
+    {
+        List<ThematicDrawing> drawings = [];
+        foreach (LayerSource layer in layers)
+        {
+            SvgDocument document = SvgDocument.Open<SvgDocument>(layer.File.FullName);
+            Envelope page = GetView(document);
+            if ((Math.Abs(page.MinX - view.MinX) > PageTolerance)
+                || (Math.Abs(page.MinY - view.MinY) > PageTolerance)
+                || (Math.Abs(page.MaxX - view.MaxX) > PageTolerance)
+                || (Math.Abs(page.MaxY - view.MaxY) > PageTolerance))
+            {
+                throw new InvalidOperationException(
+                    $"The map of {layer.Name} is drawn on a page of {page} and the country map on one of {view}.");
+            }
+
+            drawings.Add(this.thematicLayerService.Read(layer.Name, document));
+        }
+
+        return [.. drawings];
+    }
+
     // Every coast and lake shore arc with the country whose land lies behind it, in longitude and
     // latitude: the unitary state or the substate, asked of the faces before they are handed to
     // the federations. An arc on the edge of a face 5i left out has no face behind it any more and
@@ -1038,10 +1235,11 @@ internal sealed class ConvertCommand : Command
             rimPoints.Max(point => point.Y));
     }
 
-    private async Task HandleAsync(FileInfo inFile, FileInfo outFile, bool debugSvg)
+    private async Task HandleAsync(FileInfo inFile, FileInfo outFile, bool debugSvg, LayerSource[] layers)
     {
         SvgDocument document = SvgDocument.Open<SvgDocument>(inFile.FullName);
         Envelope sourceEnvelope = this.GetEnvelope(document);
+        ThematicDrawing[] drawings = this.ReadLayers(layers, GetView(document));
 
         // The graph every later phase works on. The tracers go in here, the coast and the lake
         // shores join them in 3, and the faces traced from the lot of them in 5 are what the
@@ -1239,13 +1437,40 @@ internal sealed class ConvertCommand : Command
                 .ConfigureAwait(false);
         }
 
+        // The thematic maps last, over the land as it finally is and once the economic zones have been
+        // drawn from its shores. Each cuts the shore where one of its borders ends, and the zones
+        // are measured from the shore arc by arc: cut first, it would have moved them. So what was
+        // made of the whole arcs has their pieces put in instead, here by the arcs and after 7b by
+        // the coordinates.
+        (ArcSplits splits, IReadOnlyList<ThematicLayer> thematic) =
+            this.thematicLayerService.Assemble(drawings, arcGraph);
+        splits.Apply(water.Graph);
+        splits.Apply([.. countries, landmass, .. economicZones]);
+        droppedNational = [.. droppedNational.Select(splits.Apply)];
+        substateDropped = [.. substateDropped.Select(splits.Apply)];
+        Country[] regions = [.. thematic.SelectMany(layer => layer.Regions)];
+        if (debugSvg)
+        {
+            foreach (ThematicLayer layer in thematic)
+            {
+                await this.diagnosticsService.WriteFacesAsync(
+                        layer.Graph.Faces,
+                        view,
+                        GetDebugFile(outFile, $"-{layer.Name.Replace(' ', '-')}"))
+                    .ConfigureAwait(false);
+            }
+        }
+
         // After both layers are assembled, since a stretch of rim is shared between them and
         // the copy a wrapped shape gets has to be the same copy in either.
-        IReadOnlyDictionary<Arc, double> offsets = this.rimService.Twin(arcGraph, [.. countries, landmass]);
+        IReadOnlyDictionary<Arc, double> offsets = this.rimService.Twin(
+            arcGraph,
+            [.. countries, landmass, .. regions],
+            [.. arcGraph.Faces, .. thematic.SelectMany(layer => layer.Graph.Faces)]);
 
         Dictionary<Coordinate, Coordinate> unprojected = new Dictionary<Coordinate, Coordinate>();
         this.UnprojectRim(arcGraph, sourceEnvelope, unprojected);
-        this.Unproject([.. countries, landmass], sourceEnvelope, unprojected, offsets);
+        this.Unproject([.. countries, landmass, .. regions], sourceEnvelope, unprojected, offsets);
 
         // The economic zones after the land, so that what the two have in common - the shores, which
         // are the land's own arcs - comes out of the memo as the land has it, and a coast is written
@@ -1286,6 +1511,27 @@ internal sealed class ConvertCommand : Command
                 [.. arc.GetFullCoordinates().Select(coordinate => this.Unproject(coordinate, sourceEnvelope, unprojected, 0.0))]);
         }
 
+        // And the borders between the regions of each thematic map, which are in its own graph.
+        foreach (Arc arc in thematic.SelectMany(layer => layer.Graph.Arcs).Where(arc => !arcs.ContainsKey(arc)))
+        {
+            arcs.Add(
+                arc,
+                [
+                    .. arc.GetFullCoordinates()
+                        .Select(
+                            coordinate => this.Unproject(
+                                coordinate,
+                                sourceEnvelope,
+                                unprojected,
+                                offsets.GetValueOrDefault(arc))),
+                ]);
+        }
+
+        Insert(
+            [.. countries, landmass, .. economicZones],
+            arcs,
+            this.GetInserted(splits, sourceEnvelope, unprojected));
+
         Country[] written = countries
             .Where(country => country.Type is CountryType.UnitaryState or CountryType.FederalState)
             .ToArray();
@@ -1300,6 +1546,10 @@ internal sealed class ConvertCommand : Command
         written = this.Filter(written, keepEveryCoordinate, "the combined output");
         economicZones = this.Filter(economicZones, keepEveryCoordinate, "the economic zones");
         Country[] landmasses = this.Filter([landmass], keepEveryCoordinate, "the landmasses");
+        (string Name, Country[] Regions)[] thematicLayers =
+        [
+            .. thematic.Select(layer => (layer.Name, this.Filter(layer.Regions, keepEveryCoordinate, layer.Name))),
+        ];
 
         // After unprojecting and before writing, so that what is checked is as close to
         // what is written as it can be. Rounding to the output decimals happens as the file
@@ -1325,6 +1575,11 @@ internal sealed class ConvertCommand : Command
             [.. written, .. economicZones],
             GetOneSidedAtSea(arcs, null, droppedFaces, unbordered));
         this.verificationService.VerifyDisjoint(written, economicZones);
+        foreach ((string name, Country[] layerRegions) in thematicLayers)
+        {
+            this.verificationService.VerifySharing(layerRegions, GetOneSided(arcs, null, droppedFaces));
+            this.verificationService.VerifyCoverage(name, landmasses, layerRegions);
+        }
 
         await WriteGeoJsonAsync(written, outFile).ConfigureAwait(false);
         await WriteGeoJsonAsync(national, GetOutFile(outFile, "-no-substates")).ConfigureAwait(false);
@@ -1337,14 +1592,15 @@ internal sealed class ConvertCommand : Command
         // with two references instead of the same line written twice. It is also why out.json
         // carries segments used three times and this does not.
         await this.topoJsonService.WriteAsync(
-                GetTopoJsonLayers(national, substates, economicZones, landmasses),
+                GetTopoJsonLayers(national, substates, economicZones, landmasses, thematicLayers),
                 arcs,
                 GetTopoJsonFile(outFile, string.Empty))
             .ConfigureAwait(false);
 
         // The zones' rings as well as the land's. A zone's shell runs along the coast, and a floor
         // raised on a coast arc to keep a zone a ring keeps the land beside it the same shape.
-        (LinearRing Ring, DirectedArc[] Arcs)[] protectable = GetProtectable([.. countries, .. economicZones, landmass]);
+        (LinearRing Ring, DirectedArc[] Arcs)[] protectable = GetProtectable(
+            [.. countries, .. economicZones, landmass, .. regions]);
 
         // The coarse outputs are simplified by arc and not by polygon: which vertices go is
         // decided once for each arc, and then those coordinates are dropped wherever they
@@ -1358,7 +1614,7 @@ internal sealed class ConvertCommand : Command
                          (Suffix: "-low", Tolerance: LowTolerance),
                      })
         {
-            HashSet<(double X, double Y)> removed = this.SelectRemoved(arcs, protectable, output.Tolerance);
+            HashSet<(double X, double Y)> removed = this.SelectRemoved(arcs, protectable, splits, output.Tolerance);
             Log.Information(
                 "Simplifying at {Tolerance} removes {Removed} of the {Total} distinct coordinates in the arcs.",
                 output.Tolerance,
@@ -1382,6 +1638,16 @@ internal sealed class ConvertCommand : Command
             this.verificationService.VerifySharing(
                 [.. simplifiedWritten, .. simplifiedZones],
                 GetOneSidedAtSea(arcs, removed, droppedFaces, unbordered));
+            (string Name, Country[] Regions)[] simplifiedThematic =
+            [
+                .. thematicLayers.Select(layer => (layer.Name, this.Filter(layer.Regions, removed, layer.Name))),
+            ];
+            foreach ((string name, Country[] layerRegions) in simplifiedThematic)
+            {
+                this.verificationService.VerifySharing(layerRegions, GetOneSided(arcs, removed, droppedFaces));
+                this.verificationService.VerifyCoverage(name, simplifiedLandmasses, layerRegions);
+            }
+
             await WriteGeoJsonAsync(simplifiedZones, GetOutFile(outFile, "-zones" + output.Suffix))
                 .ConfigureAwait(false);
 
@@ -1392,7 +1658,12 @@ internal sealed class ConvertCommand : Command
                 pair => pair.Key,
                 pair => pair.Value.Where(coordinate => !removed.Contains((coordinate.X, coordinate.Y))).ToArray());
             await this.topoJsonService.WriteAsync(
-                    GetTopoJsonLayers(simplified, simplifiedSubstates, simplifiedZones, simplifiedLandmasses),
+                    GetTopoJsonLayers(
+                        simplified,
+                        simplifiedSubstates,
+                        simplifiedZones,
+                        simplifiedLandmasses,
+                        simplifiedThematic),
                     simplifiedArcs,
                     GetTopoJsonFile(outFile, output.Suffix))
                 .ConfigureAwait(false);

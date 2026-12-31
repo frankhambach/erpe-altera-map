@@ -27,6 +27,10 @@ public interface IRimService
 
     // 7a': gives each wrapped shape its own copy of the rim arcs it is bounded by, since the
     // copy it shares with the shape inside the rim is written at the other longitude. Returns
-    // the offset every arc is to be written with.
-    IReadOnlyDictionary<Arc, double> Twin(ArcGraph arcGraph, IEnumerable<Country> countries);
+    // the offset every arc is to be written with. The faces are the land's and those of every
+    // thematic layer, whose borders are arcs of their own and have an offset as well.
+    IReadOnlyDictionary<Arc, double> Twin(
+        ArcGraph arcGraph,
+        IEnumerable<Country> countries,
+        IEnumerable<Face> faces);
 }
