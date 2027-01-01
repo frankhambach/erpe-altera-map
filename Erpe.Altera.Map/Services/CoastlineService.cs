@@ -105,6 +105,19 @@ public sealed class CoastlineService : ICoastlineService
     // towards this one is the sign that the search is being cut short.
     private const double MaximumNeedleSearch = 5.0;
 
+    // How acute a wedge of water has to be before it is two shapes disagreeing about one shore
+    // rather than an inlet, as an angle in radians: 0.06 is about 3.4 degrees, a wedge at least 17
+    // times as deep as it is wide. Asked of the wedge twice, of its mouth against its depth and of
+    // its area against its depth, so that neither a wide basin behind a narrow mouth nor a fold whose
+    // areas cancel passes for one. How wide the mouth may be at most is MaximumNeedleReturn.
+    //
+    // Measured over the 813,281 points of the coast and lake rings as 3e leaves them: the three
+    // longest, at Egypt and Katesh, Siam and Khumer, and Dalmatia and Fiume, come to 0.00006, 0.00027
+    // and 0.00087, two lakes and the coast at Orlamsquab and Natalia to between 0.008 and 0.05, and the
+    // last under the line is 0.056. There is a gap from there to 0.070 and real corners of the shore
+    // thicken steadily after it, so the line is a judgement above 0.01 and not for the three it is for.
+    private const double MaximumWedgeAngle = 0.06;
+
     // How much of a tracer has to lie within that margin of the shore before the run is a
     // border drawn along the water's edge rather than one that merely ends at it.
     //
@@ -190,6 +203,7 @@ public sealed class CoastlineService : ICoastlineService
         List<double> necks = [];
         int pieces = 0;
         List<(double Radius, double Length)> needles = [];
+        List<Wedge> wedges = [];
         List<double> keptInlets = [];
         int lakeCount = 0;
         int gapCount = 0;
@@ -203,7 +217,11 @@ public sealed class CoastlineService : ICoastlineService
             // round on a ring that bounds water rather than land.
             // Needles after the slits rather than before, so that a run the fill leaves behind
             // is still asked about. Neither makes work for the other on this map.
-            Coordinate[] shell = RemoveNeedles(FillSlits(polygon.Shell, slits, keptInlets), needles);
+            // And the wedges last of all, since what either of the others closes is no wedge any more.
+            Coordinate[] shell = CloseWedges(
+                RemoveNeedles(FillSlits(polygon.Shell, slits, keptInlets), needles),
+                false,
+                wedges);
             shells.Add(shell);
             arcGraph.AddArc(ArcKind.Coast, this.coordinateSequenceFactory.Create(shell));
 
@@ -240,7 +258,10 @@ public sealed class CoastlineService : ICoastlineService
                 {
                     // A lake shore is where the needles are: 3d only ever asked this ring
                     // whether it was water, and nothing has taken anything off it since.
-                    Coordinate[] shore = RemoveNeedles(hole.CoordinateSequence.ToCoordinateArray(), needles);
+                    Coordinate[] shore = CloseWedges(
+                        RemoveNeedles(hole.CoordinateSequence.ToCoordinateArray(), needles),
+                        true,
+                        wedges);
                     arcGraph.AddArc(ArcKind.Lake, this.coordinateSequenceFactory.Create(shore));
                     lakes.Add(this.geometryFactory.CreatePolygon(this.geometryFactory.CreateLinearRing(shore)));
                     ++lakeCount;
@@ -248,6 +269,7 @@ public sealed class CoastlineService : ICoastlineService
             }
         }
 
+        int led = this.LeadTracers(arcGraph, wedges);
         (int clipped, double removed) = this.ClipTracers(arcGraph, lakes);
         (int shoreClipped, double shoreRemoved, int stranded, double discarded) =
             this.ClipShoreRuns(arcGraph, shells);
@@ -325,6 +347,19 @@ public sealed class CoastlineService : ICoastlineService
                 needles.Max(needle => needle.Radius));
         }
 
+        if (wedges.Count > 0)
+        {
+            Log.Information(
+                "Closed {Wedges} wedges of water between two walls of one shore, {Length:0.####} units of line in "
+                + "all, the longest of them {Longest:0.####} units and the widest {Widest:0.####} across its mouth, and "
+                + "carried {Led} borders that ended inside one out to its mouth.",
+                wedges.Count,
+                wedges.Sum(wedge => wedge.Length),
+                wedges.Max(wedge => wedge.Length),
+                wedges.Max(wedge => wedge.Width),
+                led);
+        }
+
         if (ambiguousCount > 0)
         {
             Log.Warning(
@@ -339,6 +374,7 @@ public sealed class CoastlineService : ICoastlineService
         // hydraulic radius times the length of a slit is the area it covered.
         return land.Sum(polygon => polygon.Area)
             + slits.Sum(slit => slit.Radius * slit.Length)
+            + wedges.Where(wedge => !wedge.IsLake).Sum(wedge => wedge.Area)
             + gapArea
             + lakes.Sum(lake => lake.Area);
     }
@@ -626,6 +662,140 @@ public sealed class CoastlineService : ICoastlineService
         return [.. coordinates];
     }
 
+    // Two shapes agree on the point their coasts part at, and beyond it one of them overshoots: it is
+    // drawn on along the other's coast, a hair off it, and doubles back to where its own coast goes.
+    // The union walks up one wall of the water between the two and down the other, and leaves a wedge
+    // a few metres wide at most and up to seven kilometres deep in the coast, which neither shape
+    // has.
+    //
+    // It is the defect 3c and RemoveNeedles fill, where neither of them sees it. Both ask whether a
+    // vertex of the ring comes back near another *vertex*, and here the tip of the overshoot lies
+    // opposite the middle of a segment of the other coast: at Egypt and Katesh 0.00007 units off it, but
+    // 0.75 from the nearest vertex of it. So the return is looked for along the segments, and the
+    // wedge is closed straight across from the vertex to the point opposite, which the ring gains.
+    //
+    // Only water. The same shape the other way round is a spit, and belongs to its country.
+    //
+    // Left in, the wedge put the node where the two countries' coasts meet at the far end of it,
+    // behind the overshoot. That is what kept the median line between their economic zones from
+    // reaching it, and gave Fiume's, Katesh's and Khumer's sea to their neighbours.
+    //
+    // The longest wedge first, so that one is closed at its mouth and not part way down it.
+    private static Coordinate[] CloseWedges(Coordinate[] ring, bool isLake, List<Wedge> wedges)
+    {
+        // Water lies to the right of a ring walked anticlockwise round land, and to the left of one
+        // round a lake.
+        List<Coordinate> open = [.. ring.SkipLast(1)];
+        bool isWaterLeft = Orientation.IsCCW(ring) == isLake;
+        while (FindWedge(open, isWaterLeft) is { } found)
+        {
+            int count = open.Count;
+            int At(int step) => (((found.Start + (found.Direction * step)) % count) + count) % count;
+
+            Coordinate[] walls = [.. Enumerable.Range(0, found.Count + 1).Select(step => open[At(step)]), found.Opposite];
+
+            // From the vertex straight to the point opposite, and everything between them gone.
+            HashSet<int> removed = [.. Enumerable.Range(1, found.Count).Select(At)];
+            List<Coordinate> closed = [];
+            for (int index = 0; index < count; ++index)
+            {
+                if (removed.Contains(index))
+                {
+                    continue;
+                }
+
+                if (index != found.Start)
+                {
+                    closed.Add(open[index]);
+                    continue;
+                }
+
+                closed.AddRange(found.Direction > 0 ? [open[index], found.Opposite] : [found.Opposite, open[index]]);
+            }
+
+            // The point opposite can be a vertex of the ring, and is then there already.
+            open = [.. closed.Where((coordinate, index) => !coordinate.Equals2D(closed[(index + 1) % closed.Count]))];
+            wedges.Add(new Wedge(walls, found.Length, found.Area, isLake, [.. open, open[0]]));
+        }
+
+        return [.. open, open[0]];
+    }
+
+    // The longest wedge of an open ring: the vertex one of its walls ends at, which way along the ring
+    // the wedge lies from there and over how many vertices, and the point opposite.
+    private static (int Start, int Direction, int Count, Coordinate Opposite, double Length, double Area)? FindWedge(
+        List<Coordinate> open,
+        bool isWaterLeft)
+    {
+        (int Start, int Direction, int Count, Coordinate Opposite, double Length, double Area)? best = null;
+        double longest = 0.0;
+        int count = open.Count;
+        for (int start = 0; start < count; ++start)
+        {
+            foreach (int direction in new[] { 1, -1 })
+            {
+                Coordinate from = open[start];
+                double sign = (direction > 0) == isWaterLeft ? 1.0 : -1.0;
+                double run = 0.0;
+                double area = 0.0;
+
+                // Three vertices have to be left for the ring to enclose anything.
+                for (int step = 1; (step < (count - 2)) && (run <= MaximumNeedleSearch); ++step)
+                {
+                    Coordinate previous = open[(((start + (direction * (step - 1))) % count) + count) % count];
+                    Coordinate current = open[(((start + (direction * step)) % count) + count) % count];
+                    Coordinate next = open[(((start + (direction * (step + 1))) % count) + count) % count];
+                    run += previous.Distance(current);
+                    area += GetTriangleArea(from, previous, current);
+
+                    Coordinate opposite = new LineSegment(current, next).ClosestPoint(from);
+                    double width = from.Distance(opposite);
+                    double length = run + current.Distance(opposite);
+                    double enclosed = sign * (area + GetTriangleArea(from, current, opposite));
+
+                    // A wedge of two straight walls is half its run deep, so its angle is twice its mouth over
+                    // the run, and eight times its area over the run squared.
+                    if ((width > MaximumNeedleReturn)
+                        || ((2.0 * width) > (MaximumWedgeAngle * length))
+                        || (enclosed <= 0.0)
+                        || ((8.0 * enclosed) > (MaximumWedgeAngle * length * length))
+                        || (length <= longest))
+                    {
+                        continue;
+                    }
+
+                    longest = length;
+                    best = (start, direction, step, opposite.Copy(), length, enclosed);
+                }
+            }
+        }
+
+        return best;
+    }
+
+    // Signed, and taken from one of the triangle's own corners, since the areas asked for are a
+    // billionth of what the shoelace terms come to from the origin.
+    private static double GetTriangleArea(Coordinate from, Coordinate one, Coordinate other)
+    {
+        return (((one.X - from.X) * (other.Y - from.Y)) - ((other.X - from.X) * (one.Y - from.Y))) / 2.0;
+    }
+
+    // Where along a line a point comes nearest, as the segment and how far off it is.
+    private static (int Segment, double Distance) Locate(Coordinate[] line, Coordinate point)
+    {
+        (int Segment, double Distance) best = (0, double.PositiveInfinity);
+        for (int i = 0; i < (line.Length - 1); ++i)
+        {
+            double distance = DistanceComputer.PointToSegment(point, line[i], line[i + 1]);
+            if (distance < best.Distance)
+            {
+                best = (i, distance);
+            }
+        }
+
+        return best;
+    }
+
     // A piece that still ends where the arc did keeps the arc's node; a piece that ends at
     // the water's edge gets a new one, which welding then attaches to the lake's ring.
     private static Node GetNode(ArcGraph arcGraph, Arc arc, Coordinate coordinate)
@@ -708,6 +878,71 @@ public sealed class CoastlineService : ICoastlineService
         }
 
         return done;
+    }
+
+    // A closed wedge is land, and the border that met the sea at the far end of it has to meet it at
+    // the mouth now, or the overshoot beside the wedge is left on the wrong side of it: the weld
+    // would take the border to the nearest shore instead, which is the other side of the overshoot, and
+    // cut it off the country it was drawn for.
+    //
+    // Not where the overshoot has no width of its own, as at Dalmatia and Fiume: the far end lies on
+    // the shore that is left, and the border ends at it already.
+    //
+    // So the border is taken along the wall the wedge was closed against, which is the other
+    // country's own coast, from the far end to the mouth. What it was drawn with beyond the far end goes:
+    // nothing at Egypt and Katesh, where it ends there, and 1.4 and 0.6 units at
+    // Siam and Khumer and at Orlamsquab and Natalia, where it was drawn on through the wedge and out
+    // along the shore. Only where the stretch that goes is no longer than a wedge can be, so that
+    // a border passing by is left alone.
+    private int LeadTracers(ArcGraph arcGraph, List<Wedge> wedges)
+    {
+        int led = 0;
+        foreach (Wedge wedge in wedges.Where(wedge => !wedge.IsEndOnShore))
+        {
+            (Arc Arc, int Segment, double Distance)? nearest = null;
+            foreach (Arc arc in arcGraph.Arcs.Where(arc => arc.Kind is ArcKind.Border or ArcKind.Substate))
+            {
+                (int segment, double distance) = Locate(arc.GetFullCoordinates(), wedge.End);
+                if ((distance <= MaximumNeedleReturn) && ((nearest == null) || (distance < nearest.Value.Distance)))
+                {
+                    nearest = (arc, segment, distance);
+                }
+            }
+
+            if (nearest == null)
+            {
+                continue;
+            }
+
+            // Turned so that the end that goes is the last one.
+            Arc tracer = nearest.Value.Arc;
+            Coordinate[] line = tracer.GetFullCoordinates();
+            Coordinate[] before = [.. line.Take(nearest.Value.Segment + 1)];
+            Coordinate[] after = [.. line.Skip(nearest.Value.Segment + 1).Reverse()];
+            double lengthBefore = this.geometryFactory.CreateLineString([.. before, wedge.End]).Length;
+            double lengthAfter = this.geometryFactory.CreateLineString([.. after, wedge.End]).Length;
+            bool isReversed = lengthBefore < lengthAfter;
+            Coordinate[] kept = isReversed ? after : before;
+            if (Math.Min(lengthBefore, lengthAfter) > MaximumNeedleSearch)
+            {
+                continue;
+            }
+
+            Coordinate[] way =
+            [
+                .. kept.Skip(1).Where(coordinate => coordinate.Distance(wedge.End) > MaximumNeedleReturn),
+                .. wedge.Way.SkipLast(1),
+            ];
+            arcGraph.Arcs.Remove(tracer);
+            arcGraph.AddArc(
+                tracer.Kind,
+                isReversed ? tracer.EndNode : tracer.StartNode,
+                arcGraph.AddNode(wedge.Way[^1].Copy()),
+                this.coordinateSequenceFactory.Create(way));
+            ++led;
+        }
+
+        return led;
     }
 
     // Borders are drawn over lakes rather than stopping at them: 136 tracers in the sample
@@ -805,8 +1040,10 @@ public sealed class CoastlineService : ICoastlineService
     // where a tracer was drawn along the same line the shore and the border carry it twice over.
     // Both then bound the faces traced there, which is a segment three rings use at once: Khumer
     // and Siam over 1.4 units of one, Namiba over 0.5 of another. The two slits behind those
-    // miss the fill for different reasons - one comes back after 0.64 units, under its minimum
-    // of 1, and the other never comes back within 0.74 of its mouth, over its maximum of 0.5.
+    // missed the fill for different reasons - one comes back after 0.64 units, under its minimum
+    // of 1, and the other never came back within 0.74 of its mouth, over its maximum of 0.5. That
+    // second one is a wedge, and CloseWedges takes it now; what is left for this is slits too open
+    // to be one.
     //
     // Cut against the shore as the coast arcs carry it, which is after the slits are filled.
     // Cutting against the shells instead would take the borders that run up a filled slit, and
@@ -983,5 +1220,27 @@ public sealed class CoastlineService : ICoastlineService
         // against the threshold and would be kept as a lake. Treat it as a gap instead.
         Polygon polygon = this.geometryFactory.CreatePolygon(hole);
         return polygon.Length < DegenerateLength ? 0.0 : polygon.Area / polygon.Length;
+    }
+
+    // A wedge that was closed: its walls from the vertex at its mouth round to the point opposite, how
+    // far round them it is, the water it enclosed, and the shore as it was left.
+    private sealed class Wedge(Coordinate[] walls, double length, double area, bool isLake, Coordinate[] shore)
+    {
+        public double Area { get; } = area;
+
+        // The far end, where the walls part.
+        public Coordinate End => this.Way[0];
+
+        // Whether the shore still passes the far end once the wedge is closed.
+        public bool IsEndOnShore => Locate(shore, this.End).Distance <= ClipMargin;
+
+        public bool IsLake { get; } = isLake;
+
+        public double Length { get; } = length;
+
+        // From the far end along the wall the wedge was closed against, out to the mouth.
+        public Coordinate[] Way { get; } = walls[Array.IndexOf(walls, walls.MaxBy(walls[0].Distance))..];
+
+        public double Width { get; } = walls[0].Distance(walls[^1]);
     }
 }

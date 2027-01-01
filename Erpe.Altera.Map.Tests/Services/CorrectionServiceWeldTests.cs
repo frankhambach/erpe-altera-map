@@ -93,6 +93,38 @@ public class CorrectionServiceWeldTests
 
     [AutoCustomizedData]
     [Test]
+    public void Weld_ShouldMoveTheVertexARingStartsAt_WhenAnEndLandsOnIt(
+        CoordinateSequenceFactory coordinateSequenceFactory)
+    {
+        // An end 0.36 units off the corner a lake's ring happens to start at. Any other corner would
+        // be moved onto the end, and so is this one: kept as well, it left the ring running out to the
+        // end and back, which is the wedge Eturia and Parasia had in their lake.
+        ArcGraph arcGraph = new ArcGraph(coordinateSequenceFactory);
+        arcGraph.AddArc(
+            ArcKind.Lake,
+            coordinateSequenceFactory.Create(
+                [
+                    new Coordinate(0.0, 0.0),
+                    new Coordinate(10.0, 0.0),
+                    new Coordinate(10.0, 10.0),
+                    new Coordinate(0.0, 10.0),
+                    new Coordinate(0.0, 0.0),
+                ]));
+        Arc border = arcGraph.AddArc(
+            ArcKind.Border,
+            coordinateSequenceFactory.Create([new Coordinate(-50.0, -50.0), new Coordinate(-0.25, -0.26)]));
+
+        new CorrectionService(new GeometryFactory()).Weld(arcGraph, 0.1, 3.0);
+
+        Arc[] shores = [.. arcGraph.Arcs.Where(arc => arc.Kind == ArcKind.Lake && arc.StartNode == border.EndNode)];
+        Coordinate[] shore = shores.Should().ContainSingle().Subject.GetFullCoordinates();
+        shore.Should().HaveCount(5);
+        shore[^1].Should().Be(border.EndNode.Coordinate);
+        shore.Should().NotContain(coordinate => coordinate.Equals2D(new Coordinate(0.0, 0.0)));
+    }
+
+    [AutoCustomizedData]
+    [Test]
     public void Weld_ShouldSplitOnce_WhenTwoEndsLandOnTheSameSegment(
         CoordinateSequenceFactory coordinateSequenceFactory)
     {

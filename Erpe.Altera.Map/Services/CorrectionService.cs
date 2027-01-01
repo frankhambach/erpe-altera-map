@@ -972,6 +972,9 @@ public sealed class CorrectionService : ICorrectionService
                     .ToList());
 
         Arc[] originals = arcGraph.Arcs.ToArray();
+        Dictionary<Node, int> ends = originals.SelectMany(arc => new[] { arc.StartNode, arc.EndNode })
+            .GroupBy(node => node)
+            .ToDictionary(grouping => grouping.Key, grouping => grouping.Count());
         arcGraph.Arcs.Clear();
         foreach (Arc arc in originals)
         {
@@ -983,6 +986,24 @@ public sealed class CorrectionService : ICorrectionService
 
             Coordinate[] coordinates = arc.GetFullCoordinates();
             Node startNode = arc.StartNode;
+            Node endNode = arc.EndNode;
+
+            // The vertex a ring starts at is a vertex like any other unless something else ends there,
+            // and a split that lands on it stands for it as it would for any other. Kept beside the node
+            // of the split, as it was, the ring went out from it to the node and back: at Eturia and
+            // Parasia the border ends 0.36 units short of the vertex their lake happened to start at, and
+            // the lake shore came out with a wedge that long and 0.005 wide in it.
+            if (arc.IsClosed && (ends[arc.StartNode] == 2))
+            {
+                startNode = arcSplits.Where(
+                            split => (split.Parameter >= 1.0)
+                                && ((split.SegmentIndex < 0) || (split.SegmentIndex == (coordinates.Length - 2))))
+                        .Select(split => split.Node)
+                        .LastOrDefault()
+                    ?? arc.StartNode;
+                endNode = startNode;
+            }
+
             int start = 0;
             foreach (Split split in arcSplits)
             {
@@ -991,7 +1012,7 @@ public sealed class CorrectionService : ICorrectionService
                 start = split.SegmentIndex + 1;
             }
 
-            AddPiece(arcGraph, arc, coordinates, start, coordinates.Length - 2, startNode, arc.EndNode);
+            AddPiece(arcGraph, arc, coordinates, start, coordinates.Length - 2, startNode, endNode);
         }
     }
 
