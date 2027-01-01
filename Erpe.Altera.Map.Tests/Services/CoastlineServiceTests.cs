@@ -214,6 +214,89 @@ public class CoastlineServiceTests
 
     [AutoCustomizedData]
     [Test]
+    public void AddArcs_ShouldCloseTheWedge_WhenOneCoastOvershootsAlongTheMiddleOfTheOther(
+        CoordinateSequenceFactory coordinateSequenceFactory)
+    {
+        GeometryFactory geometryFactory = CreateGeometryFactory(coordinateSequenceFactory);
+        ArcGraph arcGraph = new ArcGraph(coordinateSequenceFactory);
+
+        // The western coast runs on along the eastern one for a unit, 0.001 off it at its tip, and
+        // doubles back. The tip has no vertex of the other coast anywhere near it, and the border ends
+        // at the far end of the wedge, where the two shapes part, as at Egypt and Katesh.
+        arcGraph.AddArc(
+            ArcKind.Border,
+            coordinateSequenceFactory.Create([new Coordinate(50.0, 20.0), new Coordinate(50.0, 0.0)]));
+
+        double area = new CoastlineService(geometryFactory).AddArcs(
+            CreateShapesWithAnOvershoot(geometryFactory, 0.001),
+            arcGraph);
+
+        Coordinate[] coast = arcGraph.Arcs.Should()
+            .ContainSingle(arc => arc.Kind == ArcKind.Coast)
+            .Which.GetFullCoordinates();
+        coast.Should().NotContain(coordinate => coordinate.Equals2D(new Coordinate(50.0, 0.0)), "that is land now");
+        coast.Should().Contain(coordinate => coordinate.Equals2D(new Coordinate(51.0, -0.001)), "the coast itself stays");
+        area.Should().BeApproximately(geometryFactory.CreatePolygon(coast).Area, 1e-9);
+
+        Arc border = arcGraph.Arcs.Should().ContainSingle(arc => arc.Kind == ArcKind.Border).Subject;
+        border.StartNode.Coordinate.Equals2D(new Coordinate(50.0, 20.0)).Should().BeTrue();
+        border.EndNode.Coordinate.Distance(new Coordinate(51.0, 0.0)).Should().BeLessThan(1e-6, "it goes on to the mouth");
+        coast.Should().Contain(coordinate => coordinate.Equals2D(border.EndNode.Coordinate), "it ends on the coast");
+    }
+
+    [AutoCustomizedData]
+    [Test]
+    public void AddArcs_ShouldKeepTheInlet_WhenTheOvershootLeavesARealAngle(
+        CoordinateSequenceFactory coordinateSequenceFactory)
+    {
+        GeometryFactory geometryFactory = CreateGeometryFactory(coordinateSequenceFactory);
+        ArcGraph arcGraph = new ArcGraph(coordinateSequenceFactory);
+
+        // The same overshoot a tenth of a unit off over one unit: six degrees of open water.
+        new CoastlineService(geometryFactory).AddArcs(CreateShapesWithAnOvershoot(geometryFactory, 0.1), arcGraph);
+
+        arcGraph.Arcs.Should()
+            .ContainSingle()
+            .Which.GetFullCoordinates()
+            .Should()
+            .Contain(coordinate => coordinate.Equals2D(new Coordinate(50.0, 0.0)));
+    }
+
+    [AutoCustomizedData]
+    [Test]
+    public void AddArcs_ShouldKeepTheSpit_WhenItIsAsThinAsAWedge(CoordinateSequenceFactory coordinateSequenceFactory)
+    {
+        GeometryFactory geometryFactory = CreateGeometryFactory(coordinateSequenceFactory);
+        ArcGraph arcGraph = new ArcGraph(coordinateSequenceFactory);
+
+        // A spit a unit long and 0.02 wide where it leaves the coast is the wedge the other way round,
+        // and land.
+        new CoastlineService(geometryFactory).AddArcs(
+            [
+                geometryFactory.CreatePolygon(
+                    geometryFactory.CreateLinearRing(
+                        [
+                            new Coordinate(0.0, 0.0),
+                            new Coordinate(50.0, 0.0),
+                            new Coordinate(50.01, -1.0),
+                            new Coordinate(50.02, 0.0),
+                            new Coordinate(100.0, 0.0),
+                            new Coordinate(100.0, 100.0),
+                            new Coordinate(0.0, 100.0),
+                            new Coordinate(0.0, 0.0),
+                        ])),
+            ],
+            arcGraph);
+
+        arcGraph.Arcs.Should()
+            .ContainSingle()
+            .Which.GetFullCoordinates()
+            .Should()
+            .Contain(coordinate => coordinate.Equals2D(new Coordinate(50.01, -1.0)));
+    }
+
+    [AutoCustomizedData]
+    [Test]
     public void AddArcs_ShouldThrowArgumentNullException_WhenArcGraphIsNull(
         CoordinateSequenceFactory coordinateSequenceFactory)
     {
@@ -520,6 +603,35 @@ public class CoastlineServiceTests
                         new Coordinate(40.0, 40.0),
                     ]),
             ]);
+    }
+
+    // Two shapes that meet along x = 50 down to the sea at y = 0, where the western one runs on for a
+    // unit along the coast of the eastern one, that far off it at the tip, before it doubles back.
+    private static Polygon[] CreateShapesWithAnOvershoot(GeometryFactory geometryFactory, double width)
+    {
+        return
+        [
+            geometryFactory.CreatePolygon(
+                geometryFactory.CreateLinearRing(
+                    [
+                        new Coordinate(0.0, 0.0),
+                        new Coordinate(49.0, -1.0),
+                        new Coordinate(51.0, -width),
+                        new Coordinate(50.0, 0.0),
+                        new Coordinate(50.0, 100.0),
+                        new Coordinate(0.0, 100.0),
+                        new Coordinate(0.0, 0.0),
+                    ])),
+            geometryFactory.CreatePolygon(
+                geometryFactory.CreateLinearRing(
+                    [
+                        new Coordinate(50.0, 0.0),
+                        new Coordinate(100.0, 0.0),
+                        new Coordinate(100.0, 100.0),
+                        new Coordinate(50.0, 100.0),
+                        new Coordinate(50.0, 0.0),
+                    ])),
+        ];
     }
 
     // Two shapes that meet along x = 50 and part company where they reach the sea at y = 0,
