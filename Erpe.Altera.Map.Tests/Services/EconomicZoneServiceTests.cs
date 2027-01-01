@@ -145,33 +145,6 @@ public class EconomicZoneServiceTests
 
     [AutoCustomizedData]
     [Test]
-    public void AddArcs_ShouldTakeTheMedianLineToItsNode_WhenOneCoastDoublesBackBesideTheOther(
-        CoordinateSequenceFactory coordinateSequenceFactory)
-    {
-        // The same oblong, but the eastern coast leaves the top node westward, along the western one and
-        // a thousandth of a unit off it, and doubles back after one unit. The median line reaches the
-        // tip of that spike and not the node behind it, as at Egypt and Katesh.
-        ShouldTakeTheMedianLineToItsNode(
-            coordinateSequenceFactory,
-            [(2950.0, 1830.0), (2950.0, 1870.0)],
-            [(2999.0, 1829.999), (3000.2, 1829.5), (3050.0, 1830.0), (3050.0, 1870.0)]);
-    }
-
-    [AutoCustomizedData]
-    [Test]
-    public void AddArcs_ShouldTakeTheMedianLineToItsNode_WhenTheWaterBetweenTheCoastsBends(
-        CoordinateSequenceFactory coordinateSequenceFactory)
-    {
-        // The spike again, with both coasts turning a corner on the way, so that no one point between
-        // them is in sight of both the node and the sea, as at Orlamsquab and Natalia.
-        ShouldTakeTheMedianLineToItsNode(
-            coordinateSequenceFactory,
-            [(2999.2, 1830.2), (2998.4, 1830.0), (2950.0, 1830.0), (2950.0, 1870.0)],
-            [(2999.2, 1830.199), (2998.6, 1830.049), (2999.2, 1830.1), (3000.2, 1829.5), (3050.0, 1830.0), (3050.0, 1870.0)]);
-    }
-
-    [AutoCustomizedData]
-    [Test]
     public void AddArcs_ShouldCutTheLimitAtTheAntimeridian_WhenItRunsRoundIt(
         CoordinateSequenceFactory coordinateSequenceFactory)
     {
@@ -216,39 +189,6 @@ public class EconomicZoneServiceTests
         Action action = () => CreateService().AddArcs(null!, [], [], SourceEnvelope);
 
         action.Should().Throw<ArgumentNullException>();
-    }
-
-    // Two coasts between the same two nodes, the western and the eastern, whose median lines are to
-    // reach both nodes and touch the shore nowhere else.
-    private static void ShouldTakeTheMedianLineToItsNode(
-        CoordinateSequenceFactory coordinateSequenceFactory,
-        (double X, double Y)[] westCoast,
-        (double X, double Y)[] eastCoast)
-    {
-        ArcGraph arcGraph = new ArcGraph(coordinateSequenceFactory);
-        Node top = arcGraph.AddNode(new Coordinate(3000.0, 1830.0));
-        Node bottom = arcGraph.AddNode(new Coordinate(3000.0, 1870.0));
-        Shore[] shores =
-        [
-            CreateCoast(arcGraph, new Country("West", CountryType.UnitaryState), top, bottom, westCoast),
-            CreateCoast(arcGraph, new Country("East", CountryType.UnitaryState), top, bottom, eastCoast),
-        ];
-        EconomicZoneService service = CreateService();
-
-        ArcGraph water = service.AddArcs(arcGraph, shores, service.GetBoundaries(shores, SourceEnvelope), SourceEnvelope).Graph;
-
-        Arc[] medians = [.. water.Arcs.Where(arc => arc.Kind == ArcKind.Median)];
-        medians.Should().HaveCount(2);
-        medians.Should().ContainSingle(arc => (arc.StartNode == bottom) || (arc.EndNode == bottom));
-        Arc median = medians.Should().ContainSingle(arc => (arc.StartNode == top) || (arc.EndNode == top)).Subject;
-        GeometryFactory geometryFactory = new GeometryFactory();
-        foreach (Shore shore in shores)
-        {
-            geometryFactory.CreateLineString(median.GetFullCoordinates())
-                .Intersection(geometryFactory.CreateLineString(shore.Arc.GetFullCoordinates()))
-                .Coordinates.Should()
-                .OnlyContain(coordinate => coordinate.Equals2D(top.Coordinate), "it meets the shore at the node alone");
-        }
     }
 
     private static EconomicZoneService CreateService()

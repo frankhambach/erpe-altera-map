@@ -102,7 +102,7 @@ The rows have no numbers: no comment names a zone step by one, and each says whi
 | **Cut back to the water.** | `EconomicZoneService.AddArcs` |
 | Cut each boundary at the antimeridian at exactly ±180, project it into the source map, and record the longitude and latitude of every point for 7b | `SplitAtAntimeridian`, `ZoneGraph.Geographic` |
 | Keep the runs over water, by even-odd against the coast and lake shores, asked only where a segment touches the shore. A segment that crosses the shore with water at both ends has passed over land and ends the run | `WaterCut.Classify`, `ShoreIndex` |
-| Fix a median line's end to the land graph's own node where its two countries' shores meet — within 0.05 units of where it crosses the shore, or within 0.25 where the way there crosses no shore — or, within 1.5, up the middle of the water between the two shores where one of them doubles back in front of the node; and otherwise leave it loose and report it | `WaterCut.Anchor`, `FindWay`, `GetMeetings` |
+| Fix a median line's end to the land graph's own node where its two countries' shores meet — within 0.05 units of where it crosses the shore, or within 0.25 where the way there crosses no shore — and otherwise leave it loose and report it | `WaterCut.Anchor`, `GetMeetings` |
 | **The sea graph.** | `ZoneAssemblyService.Assemble` |
 | Put in the shores and the rim over land, which are the land graph's own arcs and are never changed; a copy of every shore of land taken round the rim, put where the land lies; and the rim over water, cut at every node it has to meet | `AddWrapped`, `AddRim` |
 | Trace the faces and give each the owner its boundary speaks for, by length: a shore says land if walked the way the land walks it and its country if the other way, a median line the country on that side, a limit its country or the high seas. The land faces are taken out | `ITopologyService.TraceFaces`, `Assign`, `Vote` |
@@ -165,7 +165,7 @@ C:/Users/frank/.dotnet/dotnet.exe run --project Erpe.Altera.Map/Erpe.Altera.Map.
 
 A full run is about four minutes, a minute and a half of it the economic zones. Write outputs to the scratchpad, not into the repo.
 
-**The test suite passes clean: 1091 tests, 0 failures.** It carried 44 failures for a long time — 43 `Unproject*` in `WinkelTripelProjectionServiceTests` and 1 `GetCoordinates*` in `SvgApproximationServiceTests` — but every one of them was a wrong expectation rather than a defect in the pipeline, and correcting them took the total from 1010 to 1008 by removing two tests that asserted nothing. **0 failing is the baseline now**; a failure is a real regression and none is expected, so do not wave one through as pre-existing, and say the total when reporting ("1091 passing, 0 failing").
+**The test suite passes clean: 1089 tests, 0 failures.** It carried 44 failures for a long time — 43 `Unproject*` in `WinkelTripelProjectionServiceTests` and 1 `GetCoordinates*` in `SvgApproximationServiceTests` — but every one of them was a wrong expectation rather than a defect in the pipeline, and correcting them took the total from 1010 to 1008 by removing two tests that asserted nothing. **0 failing is the baseline now**; a failure is a real regression and none is expected, so do not wave one through as pre-existing, and say the total when reporting ("1089 passing, 0 failing").
 
 ## Conventions that will fail the build if ignored
 
