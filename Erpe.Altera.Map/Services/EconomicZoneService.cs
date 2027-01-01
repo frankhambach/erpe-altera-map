@@ -146,6 +146,14 @@ public sealed class EconomicZoneService : IEconomicZoneService
     // Natalia was given Namiba's whole zone with its own.
     private const double ReachTolerance = 0.25;
 
+    // How far from the node of its two countries a median line may lose its way and still be taken
+    // to it up the middle of the water between their shores, in units of the source map. See
+    // WaterCut.FindWay. The five places on this map where that happens lie 0.25 to 1.12 units from
+    // their node, and no median end is left loose further off than that, so nothing measured
+    // says where above it the figure has to stop. It is a bound on the search: what lets a way
+    // through is that it touches no shore.
+    private const double ChannelReach = 1.5;
+
     // How many of the median lines that reach the shore away from any node of their two countries,
     // and of the crossings left between arcs, are named in the log.
     private const int MaximumReported = 20;
@@ -309,7 +317,8 @@ public sealed class EconomicZoneService : IEconomicZoneService
 
         Stopwatch stopwatch = Stopwatch.StartNew();
         ArcGraph water = new ArcGraph(arcGraph);
-        WaterCut cut = new WaterCut(water, new ShoreIndex(arcGraph.Arcs), GetMeetings(shores));
+        Shore[] all = [.. shores];
+        WaterCut cut = new WaterCut(water, new ShoreIndex(arcGraph.Arcs), GetMeetings(all), GetShoresAtNodes(all));
         HashSet<Coordinate> antimeridian = [];
         Dictionary<Coordinate, Coordinate> geographic = [];
         foreach (ZoneBoundary boundary in boundaries)
@@ -348,12 +357,14 @@ public sealed class EconomicZoneService : IEconomicZoneService
             "{Anchored} median line ends fixed to the node at which their countries' shores meet, the furthest "
             + "{Furthest:G3} units from where the line crosses the shore; {Wavering} runs out from a node and back to it "
             + "left out, and {Skipped} points passed over that the node could not reach without crossing the shore; "
-            + "{Reached} more ends joined straight to their node over water from further away.",
+            + "{Reached} more ends joined straight to their node over water from further away, and {Threaded} up the "
+            + "middle of the water between the two shores.",
             cut.Anchored,
             cut.Furthest,
             cut.Wavering,
             cut.Skipped,
-            cut.Reached);
+            cut.Reached,
+            cut.Threaded);
 
         // None is expected, since a median line, a limit and a shore never cross and every meeting
         // of a median line with the shore has been made a node.
@@ -880,6 +891,23 @@ public sealed class EconomicZoneService : IEconomicZoneService
         return meetings;
     }
 
+    // The shores that leave each node of the land graph, each with its line running away from the node.
+    private static ILookup<Node, (Country Owner, Coordinate[] Line)> GetShoresAtNodes(IEnumerable<Shore> shores)
+    {
+        return shores.Where(shore => !shore.Arc.IsClosed)
+            .SelectMany(
+                shore =>
+                {
+                    Coordinate[] line = shore.Arc.GetFullCoordinates();
+                    return new[]
+                    {
+                        (Node: shore.Arc.StartNode, shore.Owner, Line: line),
+                        (Node: shore.Arc.EndNode, shore.Owner, Line: line.Reverse().ToArray()),
+                    };
+                })
+            .ToLookup(end => end.Node, end => (end.Owner, end.Line));
+    }
+
     // A boundary in pieces that each stay on one side of the antimeridian. Where it crosses, the
     // crossing is found on the great circle between the two points either side, and each piece
     // ends there at exactly 180 degrees, east on the one and west on the other.
@@ -1360,7 +1388,8 @@ public sealed class EconomicZoneService : IEconomicZoneService
     private sealed class WaterCut(
         ArcGraph water,
         ShoreIndex shore,
-        Dictionary<(Country First, Country Second), List<Node>> meetings)
+        Dictionary<(Country First, Country Second), List<Node>> meetings,
+        ILookup<Node, (Country Owner, Coordinate[] Line)> shoresAt)
     {
         private readonly Dictionary<Coordinate, Node> ends = [];
 
@@ -1383,6 +1412,8 @@ public sealed class EconomicZoneService : IEconomicZoneService
         public int OverLand { get; private set; }
 
         public int Tested { get; private set; }
+
+        public int Threaded { get; private set; }
 
         public void Add(ZoneBoundary boundary, Coordinate[][] lines)
         {
@@ -1416,34 +1447,83 @@ public sealed class EconomicZoneService : IEconomicZoneService
             }
         }
 
+        // The points halfway between two shores that leave one node, at every corner of either within
+        // reach of it, nearest the node first.
+        private static Coordinate[] GetMiddles(Coordinate[] one, Coordinate[] other)
+        {
+            Coordinate node = one[0];
+
+            return
+            [
+                .. GetMiddlesAtCorners(one, other)
+                    .Concat(GetMiddlesAtCorners(other, one))
+                    .OrderBy(node.Distance)
+                    .ThenBy(middle => middle.X)
+                    .ThenBy(middle => middle.Y),
+            ];
+        }
+
+        private static IEnumerable<Coordinate> GetMiddlesAtCorners(Coordinate[] corners, Coordinate[] across)
+        {
+            LineSegment[] segments =
+            [
+                .. GetWithinReach(across).Zip(GetWithinReach(across).Skip(1), (start, end) => new LineSegment(start, end)),
+            ];
+
+            return GetWithinReach(corners)
+                .Skip(1)
+                .Select(
+                    corner =>
+                    {
+                        Coordinate opposite = segments.Select(segment => segment.ClosestPoint(corner))
+                            .MinBy(corner.Distance)!;
+                        return new Coordinate((corner.X + opposite.X) / 2.0, (corner.Y + opposite.Y) / 2.0);
+                    });
+        }
+
+        // A shore's line from its node as far as its first corner beyond reach, that one included, so
+        // that a long first segment is there to be measured against.
+        private static IEnumerable<Coordinate> GetWithinReach(Coordinate[] line)
+        {
+            int beyond = Array.FindIndex(line, coordinate => coordinate.Distance(line[0]) > ChannelReach);
+
+            return beyond < 0 ? line : line.Take(beyond + 1);
+        }
+
         // The run from first to last, both over water. Each end is the line's own end, if the run
         // reaches it, and otherwise the node the line crosses the shore at.
         private void AddRun(ZoneBoundary boundary, Coordinate[] line, int first, int last)
         {
-            (Node start, int from) = first == 0
-                ? (this.GetEnd(line[0]), 1)
+            (Node start, int from, Coordinate[] fromStart) = first == 0
+                ? (this.GetEnd(line[0]), 1, [])
                 : this.Anchor(boundary, line[first - 1], line[first], first, first + 1);
-            (Node end, int to) = last == (line.Length - 1)
-                ? (this.GetEnd(line[^1]), last - 1)
+            (Node end, int to, Coordinate[] fromEnd) = last == (line.Length - 1)
+                ? (this.GetEnd(line[^1]), last - 1, [])
                 : this.Anchor(boundary, line[last + 1], line[last], last, last - 1);
 
             // A node fixed in place of where the line crossed the shore is not quite where it
             // crossed, and the straight way from it to the first point over water can cut across a
             // hook of the shore beside it: 78 cm of coast, once, on this map. The arc starts from
-            // the first point the node can reach without crossing the shore.
-            while ((first > 0) && (from <= to) && shore.IsCrossedApartFrom(start.Coordinate, line[from]))
+            // the first point the node can reach without crossing the shore. A way found by FindWay has been
+            // asked that of every segment.
+            while ((first > 0) && (fromStart.Length == 0) && (from <= to) && shore.IsCrossedApartFrom(start.Coordinate, line[from]))
             {
                 ++from;
                 ++this.Skipped;
             }
 
-            while ((last < (line.Length - 1)) && (to >= from) && shore.IsCrossedApartFrom(end.Coordinate, line[to]))
+            while ((last < (line.Length - 1)) && (fromEnd.Length == 0) && (to >= from) && shore.IsCrossedApartFrom(end.Coordinate, line[to]))
             {
                 --to;
                 ++this.Skipped;
             }
 
-            Coordinate[] interior = to >= from ? line[from..(to + 1)] : [];
+            Coordinate[] interior =
+            [
+                .. fromStart,
+                .. to >= from ? line[from..(to + 1)] : [],
+                .. fromEnd.Reverse(),
+            ];
             if ((start == end) && ((interior.Length < 2) || ((first > 0) && (last < (line.Length - 1)))))
             {
                 // Out from a node over the water and back to the same node: the median wavering
@@ -1460,8 +1540,9 @@ public sealed class EconomicZoneService : IEconomicZoneService
         // The node at which the line crosses the shore between a point over land and the next over
         // water, given with the index the arc's interior starts or ends at. Failing a node close
         // enough, the point over water is the arc's end and is left loose, and the interior starts
-        // or ends past it.
-        private (Node Node, int Index) Anchor(
+        // or ends past it. The way is what the arc passes through between the node and that index, the
+        // node's end first, and is empty wherever the node is reached in a straight line.
+        private (Node Node, int Index, Coordinate[] Way) Anchor(
             ZoneBoundary boundary,
             Coordinate outside,
             Coordinate inside,
@@ -1470,16 +1551,15 @@ public sealed class EconomicZoneService : IEconomicZoneService
         {
             Node? best = null;
             double distance = double.MaxValue;
-            if ((boundary.Second != null)
-                && meetings.TryGetValue(GetPair(boundary.First, boundary.Second), out List<Node>? nodes))
+            List<Node> nodes = boundary.Second == null
+                ? []
+                : meetings.GetValueOrDefault(GetPair(boundary.First, boundary.Second), []);
+            foreach (Node node in nodes)
             {
-                foreach (Node node in nodes)
+                double candidate = DistanceComputer.PointToSegment(node.Coordinate, outside, inside);
+                if (candidate < distance)
                 {
-                    double candidate = DistanceComputer.PointToSegment(node.Coordinate, outside, inside);
-                    if (candidate < distance)
-                    {
-                        (best, distance) = (node, candidate);
-                    }
+                    (best, distance) = (node, candidate);
                 }
             }
 
@@ -1487,7 +1567,7 @@ public sealed class EconomicZoneService : IEconomicZoneService
             {
                 ++this.Anchored;
                 this.Furthest = Math.Max(this.Furthest, distance);
-                return (best, anchored);
+                return (best, anchored, []);
             }
 
             if ((best != null)
@@ -1495,14 +1575,97 @@ public sealed class EconomicZoneService : IEconomicZoneService
                 && !shore.IsCrossedApartFrom(best.Coordinate, inside))
             {
                 ++this.Reached;
-                return (best, anchored);
+                return (best, anchored, []);
+            }
+
+            foreach (Node node in nodes.Where(node => node.Coordinate.Distance(inside) <= ChannelReach)
+                         .OrderBy(node => node.Coordinate.Distance(inside))
+                         .ThenBy(node => node.Id))
+            {
+                Coordinate[]? way = this.FindWay(boundary, node, inside);
+                if (way != null)
+                {
+                    ++this.Threaded;
+                    return (node, anchored, way);
+                }
             }
 
             string where = string.Create(
                 CultureInfo.InvariantCulture,
                 $"{boundary.Kind} {boundary.First.Id}/{boundary.Second?.Id} at {inside.X:F2}, {inside.Y:F2}");
             this.Loose.Add(where + string.Create(CultureInfo.InvariantCulture, $", nearest node {distance:G3}"));
-            return (this.GetEnd(inside), loose);
+            return (this.GetEnd(inside), loose, []);
+        }
+
+        // The way from a node to a point over water where the straight one crosses the shore: up the
+        // middle of the water between the two countries' shores, through points halfway between
+        // them at their corners, as few as get there. Null where there is none that touches no shore.
+        //
+        // It is for the places where the two shores leave their node along nearly one line and one of
+        // them doubles back a little way out, most of which FindSlivers reports. The water between them is
+        // a wedge a few metres across, too narrow to be resolved; the median comes in from the sea,
+        // loses itself over land at the mouth of the wedge, and the spike the one shore makes stands between
+        // it and the node. Left loose there the line divides nothing, the water of both countries is
+        // one face, and the vote gave all of it to the one with the longer shore: Fiume, Katesh and
+        // Orlamsquab had no zone at all, and Khumer and Parasia were short of one, 36,000 square units
+        // in five faces. No sharing check sees it, since every shore still has a zone beside it.
+        //
+        // What the median does inside the wedge means nothing at that width, and halfway is as good a
+        // line as any; what matters is that it reaches the node. A scrap of median lying inside the
+        // wedge is taken to the node at both its ends, and AddRun drops it as wavering.
+        private Coordinate[]? FindWay(ZoneBoundary boundary, Node node, Coordinate inside)
+        {
+            foreach ((Country _, Coordinate[] one) in shoresAt[node].Where(end => end.Owner == boundary.First))
+            {
+                foreach ((Country _, Coordinate[] other) in shoresAt[node].Where(end => end.Owner == boundary.Second))
+                {
+                    Coordinate[]? way = this.FindWay(GetMiddles(one, other), node, inside);
+                    if (way != null)
+                    {
+                        return way;
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        // Searched for breadth first, so the way found has the fewest points there can be, ties going to
+        // the points nearest the node. Going each time to the furthest point in sight was tried and is
+        // not enough: at Orlamsquab and Natalia the one shore zigzags twice, and it ran into a dead end.
+        // Only through points over water, since those halfway between the far sides of two shores lie
+        // over the land behind them and are in sight of the node as well.
+        private Coordinate[]? FindWay(Coordinate[] middles, Node node, Coordinate inside)
+        {
+            Coordinate[] stops = [node.Coordinate, .. middles.Where(shore.IsOverWater)];
+            int[] previous = new int[stops.Length];
+            Array.Fill(previous, -1);
+            Queue<int> queue = new Queue<int>([0]);
+            while (queue.TryDequeue(out int current))
+            {
+                if (!shore.IsCrossedApartFrom(stops[current], inside))
+                {
+                    List<Coordinate> way = [];
+                    for (int stop = current; stop > 0; stop = previous[stop])
+                    {
+                        way.Add(stops[stop]);
+                    }
+
+                    way.Reverse();
+                    return [.. way];
+                }
+
+                for (int next = 1; next < stops.Length; ++next)
+                {
+                    if ((previous[next] < 0) && !shore.IsCrossedApartFrom(stops[current], stops[next]))
+                    {
+                        previous[next] = current;
+                        queue.Enqueue(next);
+                    }
+                }
+            }
+
+            return null;
         }
 
         // Which points of the line lie over water, and which segments - each marked at the point it
